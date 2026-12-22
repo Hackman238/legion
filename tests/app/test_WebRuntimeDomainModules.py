@@ -853,9 +853,13 @@ class WebRuntimeDomainModulesTest(unittest.TestCase):
 
         self.assertEqual("browser", runtime_tools.runner_type_for_tool(runtime, "screenshooter"))
         self.assertEqual("manual", runtime_tools.runner_type_for_tool(runtime, "responder"))
-        self.assertEqual("manual", runtime_tools.runner_type_for_tool(runtime, "custom-tool", "operator clipboard"))
+        self.assertEqual("manual", runtime_tools.runner_type_for_tool(runtime, "manual-review"))
+        self.assertEqual("local", runtime_tools.runner_type_for_tool(runtime, "manualtester"))
         self.assertEqual("manual", runtime_tools.runner_type_for_approval_item(runtime, {"tool_id": "ntlmrelayx"}))
-        self.assertEqual("local", runtime_tools.runner_type_for_tool(runtime, "whatweb-http", "whatweb [WEB_URL]"))
+        self.assertEqual("local", runtime_tools.runner_type_for_tool(runtime, "whatweb-http"))
+        runtime._lock = threading.RLock()
+        runtime._load_engagement_policy_locked = lambda **_kwargs: {"runner_preference": "manual"}
+        self.assertEqual("manual", runtime_tools.runner_type_for_approval_item(runtime, {"tool_id": "screenshooter"}))
 
     def test_runtime_artifacts_module_deletes_screenshot_and_prunes_state(self):
         from app.web import runtime_artifacts

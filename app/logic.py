@@ -424,7 +424,12 @@ class Logic:
                 command_template = AppSettings._canonicalize_web_target_placeholders(command_template)
                 if "nmap" in str(command_template).lower():
                     command_template = AppSettings._ensure_nmap_stats_every(command_template)
-                scheduler_preferences = scheduler_config.load()
+                integrations = scheduler_config.load().get("integrations", {})
+
+                def integration_key(name):
+                    entry = integrations.get(name, {}) if isinstance(integrations, dict) else {}
+                    return str((entry if isinstance(entry, dict) else {}).get("api_key", "") or "")
+
                 hostname_value = str(request.hostname or "").strip()
                 root_domain = registrable_root_domain(hostname_value) or registrable_root_domain(str(request.host_ip))
                 running_folder = self.activeProject.properties.runningFolder
@@ -442,40 +447,9 @@ class Logic:
                     service_name=str(request.service_name or ""),
                     extra_placeholders={
                         "ROOT_DOMAIN": shlex.quote(root_domain) if root_domain else "",
-                        "GRAYHAT_API_KEY": shlex.quote(
-                            str(
-                                (
-                                    (
-                                        scheduler_preferences.get("integrations", {})
-                                        if isinstance(scheduler_preferences.get("integrations", {}), dict) else {}
-                                    ).get("grayhatwarfare", {})
-                                    if isinstance(
-                                        (
-                                            scheduler_preferences.get("integrations", {})
-                                            if isinstance(scheduler_preferences.get("integrations", {}), dict) else {}
-                                        ).get("grayhatwarfare", {}),
-                                        dict,
-                                    ) else {}
-                                ).get("api_key", "")
-                            ) or ""
-                        ),
-                        "SHODAN_API_KEY": shlex.quote(
-                            str(
-                                (
-                                    (
-                                        scheduler_preferences.get("integrations", {})
-                                        if isinstance(scheduler_preferences.get("integrations", {}), dict) else {}
-                                    ).get("shodan", {})
-                                    if isinstance(
-                                        (
-                                            scheduler_preferences.get("integrations", {})
-                                            if isinstance(scheduler_preferences.get("integrations", {}), dict) else {}
-                                        ).get("shodan", {}),
-                                        dict,
-                                    ) else {}
-                                ).get("api_key", "")
-                            ) or ""
-                        ),
+                        "GRAYHAT_API_KEY": shlex.quote(integration_key("grayhatwarfare")),
+                        "SHODAN_API_KEY": shlex.quote(integration_key("shodan")),
+                        "CHAOS_API_KEY": shlex.quote(integration_key("chaos")),
                     },
                 )
                 command = AppSettings._collapse_redundant_fallbacks(command)

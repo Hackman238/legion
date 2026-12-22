@@ -106,6 +106,10 @@ venv.bak/
 # temps
 tmp/
 
+# saved projects (client data) and the folders next to them
+*.legion
+*-tool-output/
+
 # init
 .initialized
 

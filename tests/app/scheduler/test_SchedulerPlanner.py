@@ -1356,7 +1356,7 @@ class SchedulerPlannerTest(unittest.TestCase):
             manager = SchedulerConfigManager(config_path=os.path.join(tmpdir, "scheduler-ai-wordpress.json"))
             manager.update_preferences({
                 "mode": "ai",
-                "engagement_policy": {"preset": "external_pentest"},
+                "engagement_policy": {"preset": "internal_recon"},
                 "provider": "none",
             })
             planner = SchedulerPlanner(manager)

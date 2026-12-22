@@ -21,14 +21,16 @@ python3 legion.py --tool-audit
 ```
 
 Re-run `pip install -r requirements.txt` after pulling updates. The web UI is `python3 legion.py --web`
-(http://127.0.0.1:5000); it is useful alongside the MCP server because both read the same project file, so the
-user can watch what the agent does.
+(http://127.0.0.1:5000). It is a separate process that starts with its own project: to see the agent's work or decide
+its approvals there, save the project from the MCP side and open that `.legion` file in the web UI.
 
 ## Kali side-by-side installer
 
 Installs under `~/.local/opt/legion-web-dev` with its own virtualenv and data directory and a `legion`
 launcher. Re-running it updates the checkout in place. With this install the Python is
-`~/.local/opt/legion-web-dev/.venv/bin/python` and `legion.py` is in `~/.local/opt/legion-web-dev/`.
+`~/.local/opt/legion-web-dev/.venv/bin/python` and `legion.py` is in `~/.local/opt/legion-web-dev/`. Its data
+directory is not the default one: set `LEGION_HOME` to `~/.local/share/legion-web-dev`
+(written out in full) in the registration, or the agent works with a different configuration than the `legion` command.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Hackman238/legion/master/scripts/install-kali-side-by-side.sh | bash
@@ -58,8 +60,8 @@ on the nmap binary and export `NMAP_PRIVILEGED=1` for the server.
 
 `LEGION_HOME` (default `~/.local/share/legion`) holds `legion.conf` (tool and scheduler action mappings),
 `scheduler-ai.json` (scheduler and AI provider preferences), autosaves and backups. API keys live in the OS
-keyring or an encrypted local store; `SHODAN_API_KEY`, `CHAOS_API_KEY`, `GRAYHATWARFARE_API_KEY`,
-`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are also honoured from the environment. Set `LEGION_HOME` in the MCP
+keyring (DPAPI on Windows); without one, as in most containers, use the environment: `SHODAN_API_KEY`, `CHAOS_API_KEY`, `GRAYHATWARFARE_API_KEY`,
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are read from it. Set `LEGION_HOME` in the MCP
 server's `env` so the agent and the web UI share one configuration.
 
 ## Registering the server
@@ -114,15 +116,16 @@ python3 /path/to/legion/skills/legion-mcp/scripts/mcp_smoke_test.py --python /pa
 
 It prints the server's name and version from `initialize`, the tool count from `tools/list` and the result
 of `list_projects`. It gives up after `--timeout` seconds (default 60) and then prints the tail of the server's
-log. The server can be started from any directory: tools run from Legion's own directory, so the bundled
-`scripts/` and `wordlists/` are found. A JSON parse error means something wrote to stdout besides the server; start it with a
+log. The server can be started from any directory: commands that use the bundled `scripts/` and
+`wordlists/` find them, and other relative paths mean the directory it was started from. A JSON parse error means something wrote to stdout besides the server; start it with a
 plain command rather than through a login shell that prints a banner.
 
 ## Operator mode
 
 By default the MCP client can read everything, start scans and run tools that the engagement policy allows, queue
-approvals, reject approvals and tighten the policy. It cannot approve an approval or change the policy to allow
-more: the agent is the party those controls check. An operator who wants to delegate both adds one variable to
+approvals, reject approvals and tighten the policy. It cannot approve an approval, overwrite an existing project
+file or change the policy to allow more, and a project whose own policy allows more than the default policy (the one
+in `scheduler-ai.json`) is held to the default: the agent is the party those controls check. An operator who wants to delegate both adds one variable to
 the server's environment when registering it:
 
 ```bash

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from app.web.http_utils import as_bool
+from app.scheduler.nmap_risk import agent_nmap_arguments
+from app.web.runtime_scan_planning import build_nmap_scan_plan
+from app.web.runtime_scan_targets import normalize_targets
 from app.web.scan_schema import (
     DiscoveryRequest,
     NmapImportRequest,
@@ -33,38 +35,73 @@ class ScanService:
         return AcceptedJobResponse.from_job(job).to_dict()
 
     def start_governed_nmap_scan(self, payload: Any, *, approvals_delegated: bool = False) -> Dict[str, Any]:
-        """An nmap scan asked for by an agent: caller-supplied arguments go through the engagement policy first.
+        """An nmap scan asked for by an agent: the arguments are checked, then the scan as a whole is judged.
 
-        The free-form `nmap_args` (and the vuln-scripts / aggressive options) are classified like any scheduler
-        command. Blocked means refused. Approval-required means refused too, unless the operator has delegated
-        approvals to the agent: a scan has no approval record a person could act on later, so the agent is told
-        to drop the risky arguments or have the operator start the scan. `nmap_path` is never taken from the
-        caller; the configured nmap is used.
+        `nmap_args` is limited to options that cannot read or write files or hide where the scan comes from
+        (nmap_risk.agent_nmap_arguments). The commands the scan will run are then classified like any scheduler
+        command, so timing, script and aggressive options count wherever they were set. Blocked means refused.
+        Approval-required means refused too, unless the operator has delegated approvals to the agent: a scan has
+        no approval record a person could act on later, so the agent is told to drop the risky arguments or have
+        the operator start the scan. `nmap_path` is never taken from the caller; the configured nmap is used.
         """
-        from app.web import runtime_tools
-
         source = dict(payload) if isinstance(payload, dict) else {}
         source.pop("nmap_path", None)
         request = NmapScanRequest.from_payload(source)
-        flags = [request.nmap_args]
-        if as_bool(request.scan_options.get("vuln_scripts", False), default=False):
-            flags.append("--script vuln")
-        if as_bool(request.scan_options.get("aggressive", False), default=False):
-            flags.append("-A")
-        verdict = runtime_tools.evaluate_command_policy(
-            self.runtime, "nmap " + " ".join(flag for flag in flags if flag), tool_id="nmap", label="Nmap scan",
-        )
-        policy = {
-            key: verdict[key] for key in ("state", "risk_tags", "reason", "risk_summary", "safer_alternative")
-        }
-        if verdict["state"] == "blocked" or (verdict["state"] == "approval_required" and not approvals_delegated):
-            return {"status": verdict["state"], "job": None, "policy": policy}
-        result = self.nmap_scan(source)
+        agent_nmap_arguments(request.nmap_args)
+        normalize_targets(request.targets)  # refuses anything that is not a target before the policy is asked
+
+        def verdict():
+            return self._scan_policy(request)
+
+        def is_refused(state: str) -> bool:
+            return state == "blocked" or (state == "approval_required" and not approvals_delegated)
+
+        def policy_check() -> None:
+            now = verdict()
+            if is_refused(now["state"]):
+                raise PermissionError(
+                    f"Not run: the engagement policy no longer allows this scan ({now['state']}: {now['reason']})."
+                )
+
+        policy = verdict()
+        if is_refused(policy["state"]):
+            return {"status": policy["state"], "job": None, "policy": policy}
+        result = self._start_nmap_scan(request, policy_check=policy_check)
         result["policy"] = policy
         return result
 
+    def _scan_policy(self, request: NmapScanRequest) -> Dict[str, Any]:
+        """The strictest verdict over the commands this scan will run."""
+        from app.web import runtime_tools
+
+        plan = build_nmap_scan_plan(
+            self.runtime,
+            targets=["192.0.2.1"],  # a host name must not look like a tool to the classifier
+            discovery=request.discovery,
+            staged=request.staged,
+            nmap_path="",
+            nmap_args=request.nmap_args,
+            output_prefix="legion-policy-check",
+            scan_mode=request.scan_mode,
+            scan_options=request.scan_options,
+        )
+        strictness = {"allowed": 0, "approval_required": 1, "blocked": 2}
+        verdicts = [
+            runtime_tools.evaluate_command_policy(
+                # Whatever the configured binary is called, it is nmap.
+                self.runtime, " ".join(["nmap", *stage["arguments"]]), tool_id="nmap", label="Nmap scan",
+            )
+            for stage in plan["stages"]
+        ]
+        verdict = max(verdicts, key=lambda item: strictness.get(item["state"], 2))
+        return {
+            key: verdict[key] for key in ("state", "risk_tags", "reason", "risk_summary", "safer_alternative")
+        }
+
     def nmap_scan(self, payload: Any) -> Dict[str, Any]:
-        request = NmapScanRequest.from_payload(payload)
+        return self._start_nmap_scan(NmapScanRequest.from_payload(payload))
+
+    def _start_nmap_scan(self, request: NmapScanRequest, **options: Any) -> Dict[str, Any]:
         job = self.runtime.start_nmap_scan_job(
             targets=request.targets,
             discovery=request.discovery,
@@ -74,6 +111,7 @@ class ScanService:
             nmap_args=request.nmap_args,
             scan_mode=request.scan_mode,
             scan_options=request.scan_options,
+            **options,
         )
         return AcceptedJobResponse.from_job(job).to_dict()
 
@@ -112,6 +150,10 @@ class ScanService:
         job = self.runtime.rerun_scan_submission(int(submission_id))
         return AcceptedJobResponse.from_job(job).to_dict()
 
-    def run_discovery(self, payload: Any) -> Dict[str, Any]:
+    def run_discovery(self, payload: Any, *, approvals_delegated: bool = False) -> Dict[str, Any]:
+        """The stock service scan of one target, as a background job, under the same policy as any agent's scan."""
         request = DiscoveryRequest.from_payload(payload)
-        return self.runtime.run_governed_discovery(request.target, run_actions=request.run_actions)
+        return self.start_governed_nmap_scan(
+            {"targets": [request.target], "run_actions": request.run_actions},
+            approvals_delegated=approvals_delegated,
+        )

@@ -89,12 +89,12 @@ def restore_project_bundle_zip_impl(runtime, zip_path: str) -> Dict[str, Any]:
             except Exception:
                 runtime.logic.activeProject = previous_project
                 if restored_project is not None and restored_project is not previous_project:
-                    close_project_instance(runtime, restored_project)
+                    _close_project_instance(runtime, restored_project)
                 raise
             activated = True
 
             if previous_project is not None and previous_project is not restored_project:
-                close_project_instance(runtime, previous_project)
+                _close_project_instance(runtime, previous_project)
     except Exception:
         # The extracted DB and tool output are only reachable through the restored project; once it
         # failed to become active nothing would ever remove them.
@@ -115,18 +115,10 @@ def restore_project_bundle_zip_impl(runtime, zip_path: str) -> Dict[str, Any]:
     }
 
 
-def close_project_instance(runtime, project) -> None:
-    try:
-        db = getattr(project, "database", None)
-        if db and hasattr(db, "dispose"):
-            db.dispose()
-    except Exception:
-        pass
+def _close_project_instance(runtime, project) -> None:
+    from app.web.runtime_projects import close_project_instance  # which imports this package
 
-    try:
-        runtime.logic.projectManager.closeProject(project)
-    except Exception:
-        pass
+    close_project_instance(runtime, project)
 
 
 def attach_restored_running_folder_locked(runtime, running_folder: str) -> None:

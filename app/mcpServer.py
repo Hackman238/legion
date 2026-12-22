@@ -1,7 +1,11 @@
 import asyncio
+import contextlib
 import json
 import os
+import signal
+import stat
 import sys
+import time
 from typing import Any, Dict, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -65,9 +69,46 @@ def _require_operator_mode(action: str) -> None:
     if operator_mode_enabled():
         return
     raise PermissionError(
-        f"{action} is not available to an MCP client by default. A person does this in the Legion web UI; "
+        f"{action} is not available to an MCP client by default. A person does this in the Legion web UI, "
+        f"with this session's project open there (save_project gives it a path first); "
         f"the operator can delegate it to the agent by starting the MCP server with {OPERATOR_MODE_ENV}=1."
     )
+
+
+def _exit_on_termination_signals() -> None:
+    """Let the cleanup in run() happen when the client stops the server with a signal instead of closing stdin."""
+    def _exit(signum, _frame):
+        raise SystemExit(128 + int(signum))
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            try:
+                signal.signal(getattr(signal, name), _exit)
+            except ValueError:  # not the main thread (embedded or under test)
+                return
+
+
+def _stop_all_work(runtime, timeout: float = 8.0) -> bool:
+    """Cancel every job and kill every tool process; False when a job is still running after `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        active = [
+            job for job in runtime.list_jobs(limit=200)
+            if str(job.get("status", "") or "").strip().lower() in {"queued", "running"}
+        ]
+        for job in active:
+            with contextlib.suppress(Exception):  # one that cannot be stopped must not save the others
+                runtime.stop_job(int(job["id"]))
+        with runtime._process_runtime_lock:
+            process_ids = list(runtime._active_processes)
+        for process_id in process_ids:
+            with contextlib.suppress(Exception):
+                runtime.kill_process(int(process_id))
+        if not active and not process_ids:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 class MCPServer:
@@ -75,7 +116,10 @@ class MCPServer:
         self._runtime = runtime
         self.tools = {
             "list_projects": {
-                "description": "List Legion projects available on disk.",
+                "description": (
+                    "List the projects Legion knows about: temporary and autosaved ones, and the open project. "
+                    "Projects saved elsewhere are not searched for; open them by path."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -97,7 +141,11 @@ class MCPServer:
                 "handler": self.open_project,
             },
             "save_project": {
-                "description": "Save the current Legion project to a path.",
+                "description": (
+                    "Save the current Legion project to a path (the open project then lives there). An existing "
+                    "project at that path is not overwritten; replace=true does so only if the operator started "
+                    "the server with LEGION_MCP_OPERATOR_MODE=1."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -109,7 +157,11 @@ class MCPServer:
                 "handler": self.save_project,
             },
             "run_discovery": {
-                "description": "Run a quick discovery scan on a target and optionally invoke the shared scheduler.",
+                "description": (
+                    "Queue the stock nmap service scan of one target and import the results; run_actions follows up "
+                    "with the scheduler. Returns a job like start_nmap_scan: poll get_job, then read list_hosts and "
+                    "list_services."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -216,7 +268,10 @@ class MCPServer:
                 "handler": self.execute_approved_plan_step,
             },
             "reject_approval": {
-                "description": "Reject a pending approval request.",
+                "description": (
+                    "Reject a pending approval request. family_action (approval_required, suppressed or blocked) also "
+                    "changes how the command family is treated from now on; an MCP client can only make that stricter."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -399,9 +454,10 @@ class MCPServer:
             },
             "start_nmap_scan": {
                 "description": (
-                    "Queue an nmap scan of targets (IPs, CIDRs, hostnames) and import the results. Extra nmap_args "
-                    "go through the engagement policy: status accepted means the scan was queued; blocked or "
-                    "approval_required means it was not (drop the risky arguments or ask the operator)."
+                    "Queue an nmap scan of targets (IPs, CIDRs, hostnames) and import the results. nmap_args takes "
+                    "full nmap option names; options that read or write files or disguise the source are refused. "
+                    "The whole scan goes through the engagement policy: status accepted means it was queued; "
+                    "blocked or approval_required means it was not (drop the risky options or ask the operator)."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -518,41 +574,43 @@ class MCPServer:
             logic.createNewTemporaryProject()
             self._own_temporary_project = logic.activeProject
         self._runtime = WebRuntime(logic)
+        # An agent that may not loosen the policy may not get a looser one by opening another project either.
+        self._runtime.policy_limited_to_default = not operator_mode_enabled()
         return self._runtime
 
     def close(self):
-        """Remove the temporary project this server created, if it is still open, still temporary and still empty.
+        """End the session: stop what it started, then remove what it left on disk.
 
-        Every session that makes a tool call starts one; without this each leaves a project file and two
-        directories in the temp directory, and list_projects offers them all back. A temporary project that holds
-        hosts or tool runs is kept: the agent may simply not have saved yet.
+        Tools run in their own process groups, so without this they would outlive the server and keep scanning with
+        nobody to read the result. The temporary project the server created is removed when it is still open, still
+        temporary and nothing was ever done with it; otherwise the agent may simply not have saved yet, so only
+        the running folder goes.
         """
-        project = getattr(self, "_own_temporary_project", None)
         runtime = self._runtime
-        if project is None or runtime is None:
+        if runtime is None or getattr(self, "_closed", False):
             return
+        self._closed = True
         try:
-            logic = runtime.logic
-            if getattr(logic, "activeProject", None) is not project or not project.properties.isTemporary:
-                return
-            from sqlalchemy import text as sql_text
+            had_jobs = bool(runtime.list_jobs(limit=1))
+            if not _stop_all_work(runtime):
+                return  # something is still writing to the project; leave it alone
+            from app.web.runtime_projects import (
+                close_project_instance, is_open_elsewhere, temporary_project_has_content,
+            )
 
-            session = project.database.session()
-            try:
-                used = 0
-                for table in ("hostObj", "process", "scheduler_pending_approval"):
-                    try:
-                        used += int(session.execute(sql_text(f'SELECT COUNT(*) FROM "{table}"')).scalar() or 0)
-                    except Exception:
-                        session.rollback()  # the approval table only exists once something was queued
-            finally:
-                session.close()
-            if used:
+            logic = runtime.logic
+            project = getattr(logic, "activeProject", None)
+            if project is None:
                 return
-            logic.projectManager.closeProject(project)
-            project.database.dispose()
+            if project.properties.isTemporary and (
+                    project is not getattr(self, "_own_temporary_project", None)
+                    or had_jobs
+                    or temporary_project_has_content(project)
+                    or is_open_elsewhere(project.properties.projectName)
+            ):
+                project.properties = project.properties._replace(isTemporary=False)
+            close_project_instance(runtime, project)
             logic.activeProject = None
-            self._own_temporary_project = None
         except Exception:
             pass  # best effort at exit; never turn a clean shutdown into a traceback
 
@@ -577,9 +635,12 @@ class MCPServer:
         runtime = self._ensure_runtime()
         from app.web.services.project_service import ProjectService
 
+        replace = _bool_arg(arguments, "replace", False)
+        if replace:
+            _require_operator_mode("Overwriting an existing project (replace=true)")
         body, _status_code = ProjectService(runtime).save_project_as({
             "path": str(arguments.get("path", "") or "").strip(),
-            "replace": _bool_arg(arguments, "replace", True),
+            "replace": replace,
         }, prefer_async=False)
         return {"project": body.get("project", {})}
 
@@ -591,7 +652,7 @@ class MCPServer:
         return service.run_discovery({
             "target": str(arguments.get("target", "localhost") or "localhost"),
             "run_actions": _bool_arg(arguments, "run_actions", False),
-        })
+        }, approvals_delegated=operator_mode_enabled())
 
     async def get_engagement_policy(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         _ = arguments
@@ -604,27 +665,18 @@ class MCPServer:
         runtime = self._ensure_runtime()
         from app.web.services.scheduler_service import SchedulerService
 
-        service = SchedulerService(runtime)
         updates = dict(arguments or {})
-        if not operator_mode_enabled():
-            from app.scheduler.policy import normalize_engagement_policy
-            from app.scheduler.policy_engine import policy_loosenings
-            from app.web.runtime_scheduler_policy_config import merge_engagement_policy_payload
+        if operator_mode_enabled():
+            return SchedulerService(runtime).update_engagement_policy(updates)
+        from app.web.runtime_scheduler_policy_config import PolicyLooseningError
 
-            current = dict(service.get_engagement_policy() or {})
-            fallback = str(current.get("legacy_goal_profile", "") or "internal_asset_discovery")
-            before = normalize_engagement_policy(current, fallback_goal_profile=fallback)
-            after = normalize_engagement_policy(
-                merge_engagement_policy_payload(current, updates), fallback_goal_profile=fallback,
-            )
-            loosened = policy_loosenings(before, after)
-            if loosened:
-                raise PermissionError(
-                    "This change would loosen the engagement policy (" + "; ".join(loosened) + "). An MCP client "
-                    "may only tighten it. A person changes it in the Legion web UI, or the operator delegates it "
-                    f"by starting the MCP server with {OPERATOR_MODE_ENV}=1."
-                )
-        return service.update_engagement_policy(updates)
+        try:
+            return SchedulerService(runtime).update_engagement_policy(updates, tighten_only=True)
+        except PolicyLooseningError as exc:
+            raise PermissionError(
+                f"{exc} An MCP client may only tighten it. A person changes it in the Legion web UI, or the operator "
+                f"delegates it by starting the MCP server with {OPERATOR_MODE_ENV}=1."
+            ) from exc
 
     async def get_plan_preview(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         runtime = self._ensure_runtime()
@@ -684,7 +736,7 @@ class MCPServer:
         return SchedulerService(runtime).reject_approval(approval_id, {
             "reason": str(arguments.get("reason", "rejected via MCP") or "rejected via MCP"),
             "family_action": str(arguments.get("family_action", "") or ""),
-        })
+        }, tighten_only=not operator_mode_enabled())
 
     async def query_graph(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         runtime = self._ensure_runtime()
@@ -735,7 +787,10 @@ class MCPServer:
         runtime = self._ensure_runtime()
         from app.web.services.graph_service import GraphService
 
-        return {"annotation": GraphService(runtime).save_annotation(arguments)["annotation"]}
+        author = str(arguments.get("created_by", "") or "").strip()
+        return {"annotation": GraphService(runtime).save_annotation({
+            **arguments, "created_by": f"mcp:{author}" if author else "mcp",  # a note by an agent has to look like one
+        })["annotation"]}
 
     async def list_hosts(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         from app.web.services.workspace_service import WorkspaceService
@@ -774,7 +829,14 @@ class MCPServer:
     async def run_tool(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         from app.web.services.tool_service import ToolService
 
-        return ToolService(self._ensure_runtime()).start_governed_tool_run(dict(arguments or {}), requested_by="MCP")
+        runtime = self._ensure_runtime()
+        result = ToolService(runtime).start_governed_tool_run(dict(arguments or {}), requested_by="MCP")
+        if result.get("status") == "approval_required":
+            # The approval lives in this project file; the person who decides has to open the same one.
+            project = runtime.get_project_details()
+            result["project"] = {"path": str(project.get("name", "") or ""),
+                                 "is_temporary": bool(project.get("is_temporary", False))}
+        return result
 
     async def start_nmap_scan(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         from app.web.services.scan_service import ScanService
@@ -856,7 +918,8 @@ class MCPServer:
         """
         method = str(request.get("method", "") or "")
         params = request.get("params", {}) if isinstance(request.get("params", {}), dict) else {}
-        is_notification = "id" not in request
+        if "id" not in request:  # a notification: never answered, so nothing it asks for may be carried out
+            return None
 
         if method == "initialize":
             from app.ApplicationInfo import applicationInfo
@@ -871,8 +934,6 @@ class MCPServer:
                     "run_scheduler and the approval tools for governed follow-up, and query_* / export_report for results."
                 ),
             })
-        if method.startswith("notifications/"):
-            return None
         if method == "ping":
             return self._jsonrpc_result(request, {})
         if method in {"tools/list", "list_tools"}:
@@ -901,17 +962,25 @@ class MCPServer:
                 "structuredContent": result if isinstance(result, dict) else {"result": result},
                 "isError": False,
             })
-        if is_notification:
-            return None
         return self._jsonrpc_error(request, -32601, "Method not found")
 
     async def run(self):
         reader = asyncio.StreamReader(limit=_MAX_REQUEST_LINE_BYTES)
-        protocol = asyncio.StreamReaderProtocol(reader)
-        await asyncio.get_event_loop().connect_read_pipe(lambda: protocol, sys.stdin)
+        _exit_on_termination_signals()
         try:
+            mode = os.fstat(sys.stdin.fileno()).st_mode
+            if stat.S_ISREG(mode) or (stat.S_ISCHR(mode) and not sys.stdin.isatty()):
+                # `--mcp-server < requests.jsonl` or `< /dev/null`: not pollable
+                reader.feed_data(sys.stdin.buffer.read())
+                reader.feed_eof()
+            else:
+                protocol = asyncio.StreamReaderProtocol(reader)
+                await asyncio.get_event_loop().connect_read_pipe(lambda: protocol, sys.stdin)
             await self._serve(reader)
         finally:
+            for name in ("SIGTERM", "SIGHUP", "SIGINT"):  # a second signal must not cut the cleanup short
+                with contextlib.suppress(AttributeError, ValueError):
+                    signal.signal(getattr(signal, name), signal.SIG_IGN)
             self.close()
 
     async def _serve(self, reader):
@@ -925,6 +994,8 @@ class MCPServer:
                 continue
             if not line:
                 break
+            if not line.strip():
+                continue
             request_id = None
             try:
                 try:

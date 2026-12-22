@@ -1,71 +1,33 @@
-import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest import mock
 
 
-class WebRuntimeDiscoveryTest(unittest.TestCase):
-    def test_run_governed_discovery_routes_through_shared_scan_path(self):
-        from app.web.runtime import WebRuntime
+class ScanServiceDiscoveryTest(unittest.TestCase):
+    """run_discovery is a queued, policy-checked scan like any other an agent starts."""
 
-        runtime = WebRuntime.__new__(WebRuntime)
-        runtime._lock = threading.RLock()
-        runtime.logic = SimpleNamespace(activeProject=None)
-        runtime._normalize_targets = lambda targets: [str(targets[0] or "").strip()] if str(targets[0] or "").strip() else []
-        runtime.create_new_temporary_project = MagicMock()
-        runtime._run_nmap_scan_and_import = MagicMock(return_value={"targets": ["10.0.0.5"], "xml_path": "/tmp/demo.xml"})
-        runtime.get_project_details = MagicMock(return_value={"name": "temp.legion"})
-        runtime.get_workspace_hosts = MagicMock(return_value=[{"id": 1, "ip": "10.0.0.5"}])
-        runtime.get_workspace_services = MagicMock(return_value=[{"service": "http"}])
-        runtime.get_scheduler_approvals = MagicMock(return_value=[{"id": 77}])
-        runtime.get_scheduler_decisions = MagicMock(return_value=[{"id": 88}])
+    def _run(self, state, **kwargs):
+        from app.web.services.scan_service import ScanService
 
-        result = WebRuntime.run_governed_discovery(runtime, "10.0.0.5", run_actions=True)
+        runtime = mock.MagicMock()
+        runtime.start_nmap_scan_job.return_value = {"id": 5, "status": "queued"}
+        verdict = {"state": state, "risk_tags": [], "reason": "", "risk_summary": "", "safer_alternative": ""}
+        with mock.patch("app.web.runtime_tools.evaluate_command_policy", return_value=verdict):
+            return runtime, ScanService(runtime).run_discovery({"target": "10.0.0.5", "run_actions": True}, **kwargs)
 
-        runtime.create_new_temporary_project.assert_called_once_with()
-        runtime._run_nmap_scan_and_import.assert_called_once_with(
-            ["10.0.0.5"],
-            discovery=True,
-            staged=False,
-            run_actions=True,
-            nmap_path="",  # resolved from settings by the scan planner
-            nmap_args="",
-            scan_mode="legacy",
-            scan_options={},
-        )
-        self.assertEqual("10.0.0.5", result["target"])
-        self.assertEqual([{"id": 1, "ip": "10.0.0.5"}], result["results"])
-        self.assertEqual([{"id": 77}], result["approvals"])
-        self.assertEqual([{"id": 88}], result["decisions"])
+    def test_discovery_queues_a_job(self):
+        runtime, result = self._run("allowed")
+        self.assertEqual(("accepted", 5), (result["status"], result["job"]["id"]))
+        call = runtime.start_nmap_scan_job.call_args.kwargs
+        self.assertEqual((["10.0.0.5"], True, True, False), (
+            call["targets"], call["run_actions"], call["discovery"], call["staged"]))
 
-    def test_run_governed_discovery_keeps_active_project(self):
-        from app.web.runtime import WebRuntime
-
-        runtime = WebRuntime.__new__(WebRuntime)
-        runtime._lock = threading.RLock()
-        runtime.logic = SimpleNamespace(activeProject=object())
-        runtime._normalize_targets = lambda targets: [str(targets[0] or "").strip()]
-        runtime.create_new_temporary_project = MagicMock()
-        runtime._run_nmap_scan_and_import = MagicMock(return_value={"targets": ["10.0.0.5"]})
-        runtime.get_project_details = MagicMock(return_value={"name": "opened.legion"})
-        runtime.get_workspace_hosts = MagicMock(return_value=[])
-        runtime.get_workspace_services = MagicMock(return_value=[])
-        runtime.get_scheduler_approvals = MagicMock(return_value=[])
-        runtime.get_scheduler_decisions = MagicMock(return_value=[])
-
-        WebRuntime.run_governed_discovery(runtime, "10.0.0.5", run_actions=False)
-
-        runtime.create_new_temporary_project.assert_not_called()
-        runtime._run_nmap_scan_and_import.assert_called_once()
-
-    def test_run_governed_discovery_requires_target(self):
-        from app.web.runtime import WebRuntime
-
-        runtime = WebRuntime.__new__(WebRuntime)
-        runtime._normalize_targets = lambda _targets: []
-
-        with self.assertRaises(ValueError):
-            WebRuntime.run_governed_discovery(runtime, "", run_actions=False)
+    def test_discovery_is_refused_when_the_policy_does_not_allow_it(self):
+        for state in ("blocked", "approval_required"):
+            runtime, result = self._run(state)
+            self.assertEqual((state, None), (result["status"], result["job"]))
+            runtime.start_nmap_scan_job.assert_not_called()
+        _runtime, result = self._run("approval_required", approvals_delegated=True)
+        self.assertEqual("accepted", result["status"])
 
 
 if __name__ == "__main__":

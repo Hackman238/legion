@@ -9,6 +9,7 @@ import subprocess
 from typing import Any, Dict, List, Optional
 
 from app.cli_utils import is_wsl, to_windows_path
+from app.target_validation import require_safe_scan_target
 from app.web.runtime_scan_targets import (
     best_scan_submission_for_subnet,
     compact_targets,
@@ -110,7 +111,11 @@ def build_nmap_scan_plan(
         scan_mode: str = "legacy",
         scan_options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    resolved_path = str(nmap_path or "").strip() or default_nmap_path(runtime)
+    for target in targets:
+        require_safe_scan_target(target)
+    resolved_path = str(nmap_path or "").strip()
+    if resolved_path in {"", "nmap"}:  # nobody chose a binary: the request defaults and the web form send "nmap"
+        resolved_path = default_nmap_path(runtime)
     raw_args = str(nmap_args or "").strip()
     try:
         extra_args = shlex.split(raw_args) if raw_args else []
@@ -231,6 +236,7 @@ def build_nmap_scan_plan(
         "output_prefix": output_prefix,
         "xml_path": f"{output_prefix}.xml",
         "command": join_shell_tokens(tokens),
+        "arguments": [shlex.quote(token) for token in tokens[1:]],
         "timeout": 5400,
     }]
     return {"xml_path": f"{output_prefix}.xml", "stages": stages}
@@ -301,6 +307,7 @@ def build_staged_scan_plan(
             "output_prefix": prefix,
             "xml_path": f"{prefix}.xml",
             "command": join_shell_tokens(command_tokens),
+            "arguments": [shlex.quote(token) for token in command_tokens[1:]],
             "timeout": int(timeout),
         }
 
@@ -421,6 +428,7 @@ def build_single_scan_plan(
             "output_prefix": output_prefix,
             "xml_path": f"{output_prefix}.xml",
             "command": join_shell_tokens(tokens),
+            "arguments": [shlex.quote(token) for token in tokens[1:]],
             "timeout": 7200 if mode == "hard" else 5400,
         }],
     }

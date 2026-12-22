@@ -24,6 +24,7 @@ Depends: ${misc:Depends},
          python3-pandas,
          python3-termcolor,
          python3-colorama,
+         python3-rich,
          python3-pyfiglet,
          python3-markupsafe,
          python3-jinja2,
@@ -46,7 +47,6 @@ Depends: ${misc:Depends},
          hping3,
          finger,
          rwho,
-         rsh-client,
          nfs-common,
          rpcbind,
          urlscan,
@@ -55,6 +55,7 @@ Depends: ${misc:Depends},
          perl,
          imagemagick
 Recommends: eyewitness,
+            rsh-client | rsh-redone-client,
             firefox-esr | chromium
 Description: operator-guided reconnaissance and penetration testing platform
  Legion imports or runs Nmap scans into a persistent project, correlates

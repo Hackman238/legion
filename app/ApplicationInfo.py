@@ -16,6 +16,8 @@ Copyright (c) 2025 Shane William Scott
 Author(s): Shane Scott (sscott@shanewilliamscott.com), Dmitriy Dubson (d.dubson@gmail.com)
 """
 
+import os
+
 applicationInfo = {
     "name": "LEGION",
     "version": "0.8.1",
@@ -39,6 +41,5 @@ def getVersion():
 
 
 def getConsoleLogo():
-    fileObj = open('./app/legionLogo.txt', 'r')
-    allData = fileObj.read()
-    return allData
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'legionLogo.txt'), encoding='utf-8') as logo:
+        return logo.read()

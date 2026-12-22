@@ -21,18 +21,26 @@ def get_legion_install_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-_BUNDLED_REFERENCE = re.compile(r"""(?:^|[\s"'(=;&|])(?:\./)?(?:scripts|wordlists)/""")
+_BUNDLED_REFERENCE = re.compile(r"""(?:^|[\s"'(=;&|])(?:\./)?((?:scripts|wordlists)/[^\s"'();&|<>]+)""")
+_BUNDLED_MODULE = re.compile(r"""\s-m\s+["']?app\.""")
 
 
 def tool_working_directory(command: str) -> Optional[str]:
     """Where a tool command should run: the install directory if it names bundled files, else unchanged (None).
 
-    Only commands that reference `scripts/` or `wordlists/` relatively need the install directory. Everything
-    else, in particular a scan carrying the operator's own arguments (`-iL targets.txt`, `--excludefile ...`),
-    keeps the directory Legion was started from, so relative paths the operator typed still resolve there.
+    Only commands that run a Legion module (`python3 -m app.shodan_probe`) or name a file Legion ships under
+    `scripts/` or `wordlists/` need the install directory. Everything else, in particular a scan carrying the
+    operator's own arguments (`-iL targets.txt`, `-w wordlists/mine.txt`), keeps the directory Legion was started
+    from, so relative paths the operator typed still resolve there.
     """
-    if _BUNDLED_REFERENCE.search(str(command or "")):
-        return get_legion_install_dir()
+    text = str(command or "")
+    install_dir = get_legion_install_dir()
+    if _BUNDLED_MODULE.search(text):
+        return install_dir
+    for reference in _BUNDLED_REFERENCE.findall(text):
+        # `wordlist.txt:FUZZ` is ffuf's way of naming a keyword
+        if any(os.path.exists(os.path.join(install_dir, name)) for name in (reference, reference.split(":", 1)[0])):
+            return install_dir
     return None
 
 

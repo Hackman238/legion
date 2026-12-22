@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from app.target_validation import require_safe_host, require_safe_port, require_safe_protocol
 from app.web.tool_schema import ToolRunRequest, WorkspaceToolTargetsQuery, WorkspaceToolsPageQuery
+
+_STRICTNESS = {"allowed": 0, "approval_required": 1, "blocked": 2}
 
 
 class ToolService:
@@ -38,8 +41,9 @@ class ToolService:
         """A tool run asked for by an agent: the engagement policy decides before anything executes.
 
         Allowed tools are queued exactly like start_tool_run. A tool the policy puts behind approval becomes a
-        pending approval per target and nothing runs; a blocked tool is refused. A person clicking Run in the web
-        UI is their own approval, which is why start_tool_run itself does not ask.
+        pending approval per target and nothing runs; a blocked tool is refused. A batch is one request, so it is
+        treated as its strictest target is. A person clicking Run in the web UI is their own approval, which is why
+        start_tool_run itself does not ask.
         """
         from app.web import runtime_tools
 
@@ -52,22 +56,31 @@ class ToolService:
         targets = list(dict.fromkeys(target for target in targets if target[0] and target[1]))
         if not targets:
             raise ValueError("host_ip, port and tool_id are required.")
-        verdict = runtime_tools.evaluate_tool_run_policy(
-            self.runtime, request.tool_id, request.protocol, request.parameters,
-        )
+        for host_ip, port, protocol in targets:  # all of them, before the first one is queued
+            require_safe_host(host_ip)
+            require_safe_port(port)
+            require_safe_protocol(protocol)
+        # A family policy is per protocol, so each protocol in the batch has its own verdict.
+        verdicts = {
+            protocol: runtime_tools.evaluate_tool_run_policy(
+                self.runtime, request.tool_id, protocol, request.parameters,
+            )
+            for protocol in dict.fromkeys(protocol for _host_ip, _port, protocol in targets)
+        }
+        verdict = max(verdicts.values(), key=lambda item: _STRICTNESS.get(item["state"], 2))
         policy = {
             key: verdict[key] for key in ("state", "risk_tags", "reason", "risk_summary", "safer_alternative")
         }  # what the caller needs to explain the outcome; the command template stays server-side
         if verdict["state"] == "allowed":
-            result = self.start_tool_run(payload)
+            result = self.start_tool_run(payload, governed=True)
             result["policy"] = policy
             return result
         if verdict["state"] == "blocked":
             return {"status": "blocked", "job": None, "jobs": [], "queued": 0, "approval_ids": [], "policy": policy}
         approval_ids = [
             runtime_tools.queue_tool_run_approval(
-                self.runtime, host_ip=host_ip, port=port, protocol=protocol, verdict=verdict,
-                requested_by=requested_by,
+                self.runtime, host_ip=host_ip, port=port, protocol=protocol, verdict=verdicts[protocol],
+                timeout=request.timeout, requested_by=requested_by,
             )
             for host_ip, port, protocol in targets
         ]
@@ -76,9 +89,10 @@ class ToolService:
             "approval_ids": approval_ids, "policy": policy,
         }
 
-    def start_tool_run(self, payload: Any) -> Dict[str, Any]:
+    def start_tool_run(self, payload: Any, *, governed: bool = False) -> Dict[str, Any]:
         """Queue one tool run, or one per entry in `targets` (a batch run shares tool, options and timeout)."""
         request = ToolRunRequest.from_payload(payload)
+        checked = {"governed": True} if governed else {}
         if not request.tool_id:
             raise ValueError("host_ip, port and tool_id are required.")
         if request.targets:
@@ -101,6 +115,7 @@ class ToolService:
                         tool_id=request.tool_id,
                         timeout=request.timeout,
                         parameters=request.parameters,
+                        **checked,
                     ))
                 except Exception as exc:
                     errors.append({"host_ip": target.host_ip, "port": target.port, "protocol": target.protocol, "error": str(exc)})
@@ -116,5 +131,6 @@ class ToolService:
             tool_id=request.tool_id,
             timeout=request.timeout,
             parameters=request.parameters,
+            **checked,
         )
         return {"status": "accepted", "job": job, "jobs": [job], "queued": 1}

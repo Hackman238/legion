@@ -7,7 +7,7 @@ import subprocess
 import threading
 import zipfile
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from app.scheduler.approvals import (
     ensure_scheduler_approval_table,
@@ -73,6 +73,7 @@ class WebRuntime:
         job_max = self._scheduler_max_jobs(scheduler_preferences)
         self.jobs = WebJobManager(max_jobs=job_max, worker_count=job_workers, on_change=self._handle_job_change)
         self._lock = threading.RLock()
+        self.policy_limited_to_default = False  # see runtime_scheduler_policy_config.load_engagement_policy_locked
         self._process_runtime_lock = threading.Lock()
         self._active_processes: Dict[int, subprocess.Popen] = {}
         self._kill_requests: set[int] = set()
@@ -138,8 +139,13 @@ class WebRuntime:
     def get_engagement_policy(self) -> Dict[str, Any]:
         return web_runtime_scheduler.get_engagement_policy(self)
 
-    def set_engagement_policy(self, updates: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        return web_runtime_scheduler.set_engagement_policy(self, updates)
+    def set_engagement_policy(
+            self,
+            updates: Optional[Dict[str, Any]] = None,
+            *,
+            tighten_only: bool = False,
+    ) -> Dict[str, Any]:
+        return web_runtime_scheduler.set_engagement_policy(self, updates, tighten_only=tighten_only)
 
     def apply_scheduler_preferences(self, updates: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return web_runtime_scheduler.apply_scheduler_preferences(self, updates)
@@ -508,12 +514,20 @@ class WebRuntime:
             update_scheduler_decision_for_approval_fn=update_scheduler_decision_for_approval,
         )
 
-    def reject_scheduler_approval(self, approval_id: int, reason: str = "rejected via web", family_action: str = ""):
+    def reject_scheduler_approval(
+            self,
+            approval_id: int,
+            reason: str = "rejected via web",
+            family_action: str = "",
+            *,
+            tighten_only: bool = False,
+    ):
         return web_runtime_scheduler.reject_scheduler_approval(
             self,
             approval_id,
             reason=reason,
             family_action=family_action,
+            tighten_only=tighten_only,
             ensure_scheduler_approval_table_fn=ensure_scheduler_approval_table,
             get_pending_approval_fn=get_pending_approval,
             update_pending_approval_fn=update_pending_approval,
@@ -682,6 +696,7 @@ class WebRuntime:
             nmap_args: str = "",
             scan_mode: str = "legacy",
             scan_options: Optional[Dict[str, Any]] = None,
+            policy_check: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         return web_runtime_scans.start_nmap_scan_job(
             self,
@@ -693,17 +708,11 @@ class WebRuntime:
             nmap_args=nmap_args,
             scan_mode=scan_mode,
             scan_options=scan_options,
+            policy_check=policy_check,
         )
 
     def start_scheduler_run_job(self) -> Dict[str, Any]:
         return web_runtime_scheduler.start_scheduler_run_job(self)
-
-    def run_governed_discovery(self, target: str, *, run_actions: bool = False) -> Dict[str, Any]:
-        return web_runtime_scans.run_governed_discovery(
-            self,
-            target,
-            run_actions=run_actions,
-        )
 
     def start_host_rescan_job(self, host_id: int) -> Dict[str, Any]:
         return web_runtime_scans.start_host_rescan_job(self, host_id)
@@ -838,6 +847,7 @@ class WebRuntime:
             tool_id: str,
             timeout: int = 300,
             parameters: Optional[Dict[str, Any]] = None,
+            governed: bool = False,
     ) -> Dict[str, Any]:
         return web_runtime_tools.start_tool_run_job(
             self,
@@ -847,6 +857,7 @@ class WebRuntime:
             tool_id=tool_id,
             timeout=timeout,
             parameters=parameters,
+            governed=governed,
         )
 
     @staticmethod
@@ -2160,6 +2171,7 @@ class WebRuntime:
             protocol: str,
             service_name: str,
             command_template: str,
+            timeout: int = 0,
     ) -> int:
         return web_runtime_scheduler.queue_scheduler_approval(
             self,
@@ -2169,6 +2181,7 @@ class WebRuntime:
             protocol,
             service_name,
             command_template,
+            timeout=timeout,
         )
 
     def _record_scheduler_decision(
@@ -2675,8 +2688,8 @@ class WebRuntime:
     def _find_command_template_for_tool(self, settings: Settings, tool_id: str) -> str:
         return web_runtime_tools.find_command_template_for_tool(self, settings, tool_id)
 
-    def _runner_type_for_tool(self, tool_id: str, command_template: str = "") -> str:
-        return web_runtime_tools.runner_type_for_tool(self, tool_id, command_template)
+    def _runner_type_for_tool(self, tool_id: str) -> str:
+        return web_runtime_tools.runner_type_for_tool(self, tool_id)
 
     def _runner_type_for_approval_item(self, item: Optional[Dict[str, Any]]) -> str:
         return web_runtime_tools.runner_type_for_approval_item(self, item)

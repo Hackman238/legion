@@ -301,11 +301,13 @@ class WebRuntimeKillHandlingTest(unittest.TestCase):
         install_dir = get_legion_install_dir()
         self.assertTrue(os.path.isfile(os.path.join(install_dir, "legion.py")))
         for command in ("bash ./scripts/smbenum.sh 10.0.0.5", "hydra -C ./wordlists/ssh-user.txt 10.0.0.5 ssh",
-                        "if [ -f scripts/rdp-sec-check.pl ]; then perl scripts/rdp-sec-check.pl 10.0.0.5:3389; fi"):
+                        "ffuf -w ./wordlists/ssh-user.txt:FUZZ -u http://h/FUZZ",
+                        "python3 -m app.shodan_probe --target 10.0.0.5 --output /tmp/out.json"):
             self.assertEqual(install_dir, tool_working_directory(command), command)
         # ...while a scan carrying the operator's own relative paths must resolve them where Legion was started.
         for command in ("nmap -iL targets.txt --excludefile exclude.txt -oA /tmp/out", "nmap --script ./custom.nse h",
-                        "python3 /opt/myscripts/probe.py 10.0.0.5"):
+                        "python3 /opt/myscripts/probe.py 10.0.0.5", "nmap --script scripts/mine.nse 10.0.0.5",
+                        "ffuf -w wordlists/mine.txt -u http://h/FUZZ", "nmap -oA scripts/ 10.0.0.5"):
             self.assertIsNone(tool_working_directory(command), command)
 
         repo = _DummyProcessRepo()

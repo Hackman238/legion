@@ -120,9 +120,10 @@ env = { LEGION_HOME = "/home/you/.local/share/legion" }
 Scans need the same privileges as the web UI, so run the client (or Legion) as root when the agent should launch
 nmap itself (or give nmap the capability and set `NMAP_PRIVILEGED=1`).
 
-The MCP client is held to the engagement policy: `run_tool` and the extra arguments of `start_nmap_scan` are
-classified first, so a risky run becomes a pending approval or is refused. By default the client cannot approve
-requests or loosen the policy; a person does that in the web UI. To delegate both to the agent, add
+The MCP client is held to the engagement policy: `run_tool`, `start_nmap_scan` and `run_discovery` are classified
+first, so a risky run becomes a pending approval or is refused. By default the client cannot approve requests, loosen
+the policy or use an opened project to get a looser one than the default; a person does that in the web UI, with the
+agent's saved project file open there. To delegate both to the agent, add
 `"LEGION_MCP_OPERATOR_MODE": "1"` to the server's `env`.
 
 An agent skill that teaches Claude Code, Codex and other Agent Skills clients how to install Legion, register the
@@ -170,7 +171,7 @@ A `Dockerfile` is included for local builds (`docker build -t legion .`). Pre-bu
 | Temporary projects, running tool output | `${LEGION_TMPDIR:-/tmp/legion}` |
 | Action mappings (scheduler, port and host actions) and staged-scan stages | `${LEGION_HOME}/legion.conf` (editable under **Settings > Application**) |
 | Scheduler and AI provider preferences | `${LEGION_HOME}/scheduler-ai.json` |
-| API keys | OS keyring or encrypted local store, never the JSON file; `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SHODAN_API_KEY`, `CHAOS_API_KEY` and `GRAYHATWARFARE_API_KEY` are also honoured |
+| API keys | OS keyring (DPAPI on Windows), never the JSON file. Without a keyring, as in most containers, set them in the environment; `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SHODAN_API_KEY`, `CHAOS_API_KEY` and `GRAYHATWARFARE_API_KEY` are also honoured |
 | Tool paths, providers, engagement policy | **Settings** in the web UI |
 | Nmap raw sockets (OS detection, `-A`) | Detected from running as root. `NMAP_PRIVILEGED=1` asserts it when nmap has the capability anyway (`setcap`, Docker `--cap-add NET_RAW` as a non-root user); `NMAP_UNPRIVILEGED=1` denies it. Without raw sockets scan plans leave OS detection out and say so in the log |
 | Web UI token | `--web-token` or `LEGION_WEB_TOKEN` (see the command-line reference) |
@@ -246,6 +247,6 @@ Legion is licensed under the GNU General Public License v3.0. See [LICENSE](LICE
 - The initial Sparta Python 2.7 codebase and application design are credited to SECFORCE.
 - Several additional `PortActions`, `PortTerminalActions`, and `SchedulerSettings` are credited to batmancrew.
 - The Nmap XML parsing engine was largely based on code by yunshu, modified by ketchup and SECFORCE.
-- `ms08-067_check` used by `smbenum.sh` is credited to Bernardo Damele A.G.
+- `ms08-067_check`, which earlier versions of `smbenum.sh` used, is credited to Bernardo Damele A.G.
 - Legion depends heavily on Nmap, Hydra, Python, Flask, SQLAlchemy, Selenium, Chromium/Firefox, and many other tools and projects.
 - Special thanks to Dmitriy Dubson for continued contributions to the project.

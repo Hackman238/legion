@@ -8,6 +8,7 @@ import parsers.Service as Service
 import parsers.Script as Script
 import parsers.OS as OS
 import parsers.Port as Port
+from app.target_validation import is_safe_port, is_safe_protocol
 
 class Host:
     ipv4 = ''
@@ -126,6 +127,8 @@ class Host:
         for hostNode in getattr(self, 'hostNodes', [self.hostNode]):
             for portNode in hostNode.getElementsByTagName('port'):
                 port = Port.Port(portNode)
+                if not str(port.portId or "") or not is_safe_port(port.portId) or not is_safe_protocol(port.protocol):
+                    continue  # a report can say anything; these values end up in tool command lines
                 key = (str(port.protocol), str(port.portId))
                 existing = ports.get(key)
                 if existing is None or self._port_score(port) >= self._port_score(existing):

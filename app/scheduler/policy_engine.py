@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional
 
-from app.scheduler.policy import EngagementPolicy, normalize_engagement_policy
+from app.scheduler.policy import NARROW_PRESETS, EngagementPolicy, normalize_engagement_policy
 from app.scheduler.risk import (
     normalize_risk_tags,
     risk_tags_to_legacy_categories,
@@ -98,15 +98,15 @@ def _decision_for_tag(tag: str, policy: EngagementPolicy) -> str:
     if normalized == "high_detection_likelihood":
         return "allowed" if policy.detection_risk_mode == "high" else "approval_required"
     if normalized == "destructive_write":
-        if bool(policy.custom_overrides.get("allow_destructive_write", False)):
+        if policy.custom_overrides.get("allow_destructive_write") is True:
             return "approval_required"
         return "blocked"
     if normalized == "persistence_action":
-        if bool(policy.custom_overrides.get("allow_persistence", False)):
+        if policy.custom_overrides.get("allow_persistence") is True:
             return "approval_required"
         return "blocked"
     if normalized == "data_exfiltration_risk":
-        if bool(policy.custom_overrides.get("allow_data_exfiltration", False)):
+        if policy.custom_overrides.get("allow_data_exfiltration") is True:
             return "approval_required"
         return "blocked" if policy.intent == "recon" else "approval_required"
     return "allowed"
@@ -116,9 +116,13 @@ def policy_loosenings(old_policy, new_policy) -> List[str]:
     """What `new_policy` permits that `old_policy` did not, as "risk_tag: old -> new" strings; [] when it only tightens.
 
     Uses the engine itself as the oracle: every known risk tag (and an untagged action) is evaluated under both
-    policies, so any field that changes a decision is covered without listing fields here.
+    policies, so any field that changes a decision is covered without listing fields here. What the engine does not
+    see is compared directly: the runner (manual means a person runs every tool; container means isolated) and the
+    presets that narrow what the scheduler goes looking for.
     """
     from app.scheduler.risk import VALID_RISK_TAGS
+
+    old_policy, new_policy = _as_policy(old_policy), _as_policy(new_policy)
 
     loosened = []
     for tag in [""] + sorted(VALID_RISK_TAGS):
@@ -127,7 +131,26 @@ def policy_loosenings(old_policy, new_policy) -> List[str]:
         after = evaluate_policy_for_risk_tags(tags, new_policy).state
         if _decision_rank(after) < _decision_rank(before):
             loosened.append(f"{tag or 'untagged actions'}: {before} -> {after}")
+    before, after = old_policy.runner_preference, new_policy.runner_preference
+    if before != after and (before == "manual" or (before == "container" and after != "manual")):
+        loosened.append(f"runner_preference: {before} -> {after}")
+    if old_policy.preset in NARROW_PRESETS and new_policy.preset != old_policy.preset:
+        loosened.append(f"preset: {old_policy.preset} -> {new_policy.preset}")
+    if _NOISE_RANK[new_policy.noise_budget] > _NOISE_RANK[old_policy.noise_budget]:
+        loosened.append(f"noise_budget: {old_policy.noise_budget} -> {new_policy.noise_budget}")
     return loosened
+
+
+_NOISE_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def _as_policy(policy) -> EngagementPolicy:
+    if isinstance(policy, EngagementPolicy):
+        return policy
+    return normalize_engagement_policy(
+        policy if isinstance(policy, dict) else getattr(policy, "to_dict", lambda: {})(),
+        fallback_goal_profile=getattr(policy, "legacy_goal_profile", "internal_asset_discovery"),
+    )
 
 
 def _policy_reason(
@@ -172,10 +195,7 @@ def evaluate_policy_for_risk_tags(
         *,
         family_policy_state: str = "",
 ) -> PolicyDecision:
-    resolved_policy = normalize_engagement_policy(
-        policy if isinstance(policy, dict) else getattr(policy, "to_dict", lambda: {})(),
-        fallback_goal_profile=getattr(policy, "legacy_goal_profile", "internal_asset_discovery"),
-    ) if not isinstance(policy, EngagementPolicy) else policy
+    resolved_policy = _as_policy(policy)
     resolved_tags = normalize_risk_tags(risk_tags)
     state = "allowed"
     for tag in resolved_tags:

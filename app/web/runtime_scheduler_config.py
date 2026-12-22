@@ -56,13 +56,15 @@ def apply_scheduler_preferences(runtime, updates: Optional[Dict[str, Any]] = Non
         normalized = dict(updates or {})
         policy_updates = normalized.get("engagement_policy") if isinstance(normalized.get("engagement_policy"), dict) else None
         if policy_updates is not None or "goal_profile" in normalized:
-            current_policy = load_engagement_policy_locked(runtime, persist_if_missing=True)
+            current_policy = load_engagement_policy_locked(runtime, persist_if_missing=True, as_stored=True)
+            requested_goal = str(normalized.get("goal_profile", "") or "").strip().lower()
             if policy_updates is not None:
                 merged_policy = merge_engagement_policy_payload(current_policy, policy_updates)
+            elif requested_goal == str(current_policy.get("legacy_goal_profile", "") or ""):
+                merged_policy = current_policy  # several presets share a goal profile; repeating it changes nothing
             else:
                 merged_policy = merge_engagement_policy_payload(
-                    current_policy,
-                    {"preset": preset_from_legacy_goal_profile(str(normalized.get("goal_profile", "") or ""))},
+                    current_policy, {"preset": preset_from_legacy_goal_profile(requested_goal)},
                 )
             resolved_policy = normalize_engagement_policy(
                 merged_policy,
@@ -71,7 +73,9 @@ def apply_scheduler_preferences(runtime, updates: Optional[Dict[str, Any]] = Non
             normalized["engagement_policy"] = resolved_policy.to_dict()
             normalized["goal_profile"] = resolved_policy.legacy_goal_profile
         saved = runtime.scheduler_config.update_preferences(normalized)
-        if isinstance(saved.get("engagement_policy"), dict):
+        # Only when the policy was part of this update: the saved default is not this project's policy, and saving
+        # an unrelated preference must not replace one with the other.
+        if policy_updates is not None or "goal_profile" in normalized:
             project = getattr(runtime.logic, "activeProject", None)
             if project:
                 ensure_scheduler_engagement_policy_table(project.database)

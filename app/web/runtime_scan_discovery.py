@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
@@ -33,13 +32,16 @@ def import_targets_from_file(runtime, file_path: str) -> Dict[str, Any]:
         project = runtime._require_active_project()
         session = project.database.session()
         host_repo = project.repositoryContainer.hostRepository
+        skipped: List[str] = []
         try:
-            added = import_targets_from_textfile(session, host_repo, file_path)
+            added = import_targets_from_textfile(session, host_repo, file_path, skipped)
         finally:
             session.close()
         return {
             "path": file_path,
             "added": int(added or 0),
+            "skipped": [target[:120] for target in skipped[:50]],
+            "skipped_count": len(skipped),
         }
 
 
@@ -279,42 +281,3 @@ def ingest_discovered_hosts(runtime, discovered_hosts: List[str], *, source_tool
         "bootstrap_error": bootstrap_error,
     }
 
-
-def run_governed_discovery(
-        runtime,
-        target: str,
-        *,
-        run_actions: bool = False,
-) -> Dict[str, Any]:
-    normalized_targets = runtime._normalize_targets([target])
-    if not normalized_targets:
-        raise ValueError("Discovery target is required.")
-
-    # Keep a project the client already opened; only fall back to a temporary one.
-    if getattr(getattr(runtime, "logic", None), "activeProject", None) is None:
-        runtime.create_new_temporary_project()
-    scan_result = runtime._run_nmap_scan_and_import(
-        normalized_targets,
-        discovery=True,
-        staged=False,
-        run_actions=bool(run_actions),
-        nmap_path="",  # resolved from settings by the scan planner
-        nmap_args="",
-        scan_mode="legacy",
-        scan_options={},
-    )
-    project = runtime.get_project_details()
-    hosts = runtime.get_workspace_hosts(include_down=True)
-    services = runtime.get_workspace_services(limit=300)
-    response = {
-        "target": str(normalized_targets[0] or ""),
-        "run_actions": bool(run_actions),
-        "project": project,
-        "scan": scan_result,
-        "results": hosts,
-        "services": services,
-    }
-    if run_actions:
-        response["approvals"] = runtime.get_scheduler_approvals(limit=100, status="pending")
-        response["decisions"] = runtime.get_scheduler_decisions(limit=100)
-    return response

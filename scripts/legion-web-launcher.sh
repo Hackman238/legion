@@ -53,7 +53,6 @@ VENV_PY="$INSTALL_DIR/.venv/bin/python3"
 LEGION_PY="$INSTALL_DIR/legion.py"
 
 export LEGION_HOME="$DATA_DIR"
-cd "$INSTALL_DIR"
 
 if [[ ! -x "$VENV_PY" ]]; then
   log_error "Legion side-by-side install is not fully installed at $INSTALL_DIR."

@@ -88,7 +88,12 @@ through a login shell.
 
 Nothing persists until a project is saved. When the server starts without a project, the first tool call
 creates a temporary one; call `save_project` with a path ending in `.legion` as soon as the work matters, and
-again at the end. `list_projects` shows what is already on disk under `LEGION_HOME`, `open_project` opens one.
+again at the end. An existing file is not overwritten: a path that is taken is refused, so choose another name.
+`open_project` opens a project file by path. `list_projects` finds temporary and autosaved projects and the open one, not
+projects saved elsewhere, so ask the user for the path when it is not listed.
+
+Closing the server (or the client exiting) stops every scan and tool that is still running. Wait for the jobs you
+need before the session ends.
 
 Paths in tool arguments (`import_nmap_xml`, `save_project`) are paths on the machine running the server, not on
 the client, which matters when the server runs in Docker or on another host.
@@ -104,14 +109,20 @@ Do not re-submit a scan because the first call returned quickly; it is running.
    or `always`; `credential_attack_mode` and the other risk modes are `blocked`, `approval` or `allowed`.
    `set_engagement_policy` may tighten the policy (and naming a preset resets to that preset's defaults); a
    change that would allow more is refused unless the operator enabled operator mode, so if the policy is
-   stricter than the user's authorization, say so and let them change it in the web UI.
+   stricter than the user's authorization, say so and let them change it in the web UI. Opening a project whose
+   stored policy allows more than the default policy does not help either: `limited_by_default_policy` in the
+   result lists what is held to the default.
 2. **Get data in.** `start_nmap_scan` with `targets` (IPs, CIDRs, hostnames) and a `scan_mode` of `easy`
    (top 1000 ports, service detection, default scripts), `hard` (no host discovery, T4), `legacy` (the classic
-   `-T4 -sV -O` scan) or `rfc1918_discovery` (chunked sweep of private ranges); `staged: true` runs the
-   configured port and script stages instead. `run_discovery` is the one-call version for a single target.
-   `import_nmap_xml` imports an existing report. Each returns a job. Extra `nmap_args` go through the policy
-   like any other command: a scan whose arguments are risky (brute-force or unsafe NSE scripts, flooding rates)
-   comes back `blocked` or `approval_required` with no job; drop those arguments or ask the user.
+   `-T4 -sV -O` scan) or `rfc1918_discovery` (chunked sweep of private ranges); `staged: true`, given
+   without a `scan_mode`, runs the configured port and script stages instead. `run_discovery` is the short form for a single target.
+   `import_nmap_xml` imports an existing report. Each returns a job, not results. The whole scan goes through the
+   policy, timing and script options included: a risky one (brute-force, exploit or unsafe NSE scripts, `-T5`,
+   flooding rates) comes back `blocked` or `approval_required` with no job; drop those options or ask the user.
+   `nmap_args` takes scan options under their full names. Options that read or write files (`-oN`, `-iL`,
+   scripts by path), hide the source (`-D`, `--proxies`) or add targets are refused; hosts belong in `targets`.
+   `--script-args` takes plain `name=value` pairs without quotes or braces, and only arguments known not to touch
+   the scanner's files; request paths are given with the script's name (`http-enum.basepath=/app/`).
 3. **Look at what came back.** `list_hosts` (filter `show_all` to include hosts that are down), `get_host` for
    the full picture of one host, `list_services` for the service view across hosts, `list_scan_history` for
    what was submitted.
@@ -120,13 +131,17 @@ Do not re-submit a scan because the first call returned quickly; it is running.
    `get_process_output` (paged with `offset` and `limit`) read its output; `kill_process` stops a runaway.
    The engagement policy decides before `run_tool` executes anything, and the result's `status` says which:
    `accepted` (queued as a job), `approval_required` (a pending approval was created, see `approval_ids`; nothing
-   ran) or `blocked` (the policy refuses it; `policy.reason` says why). The catalog's `danger_categories` show in
-   advance which tools are likely to need approval. Treat `approval_required` as a question for the user, not
+   ran) or `blocked` (the policy refuses it; `policy.reason` says why). The catalog's `danger_categories` are a rough
+   grouping, not the verdict: a tool without any can still need approval, so go by what `run_tool` answers. Treat `approval_required` as a question for the user, not
    as something to approve yourself.
 5. **Let the scheduler plan.** `get_plan_preview` shows the next governed steps for a host or service
    without running anything. `run_scheduler` starts a governed run over the whole project; it creates approvals
    for anything the policy marks risky. `list_approvals` (status `pending`) shows what is waiting; report it to
-   the user, who approves in the web UI. `reject_approval` with a `reason` is always available. `approve_approval`
+   the user, who decides in the web UI. Approvals are stored in the project file, and the web UI starts with a
+   project of its own: `save_project` first, then give the user that path so they open the same `.legion` file
+   there (`python3 legion.py --web`, Open). What they approve there runs there, unless the
+   runner preference is `manual` or the tool needs a person: then they run it themselves. `reject_approval` with a `reason`
+   is always available, except with a `family_action` that would lift a block. `approve_approval`
    and `execute_approved_plan_step` work only in operator mode, and then only when the user has decided.
 6. **Read results.** `query_findings` for findings, `query_state` for the consolidated target state of a host,
    `query_graph` for the evidence graph (`search`, `node_types`, `min_confidence`), `list_execution_traces` and

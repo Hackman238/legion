@@ -29,6 +29,8 @@ def is_project_artifact_path(runtime, project, path: str) -> bool:
     roots = [
         getattr(getattr(project, "properties", None), "outputFolder", ""),
         getattr(getattr(project, "properties", None), "runningFolder", ""),
+        # Tools that ran before a Save As wrote here; kept until the project is closed.
+        *(getattr(runtime, "_retired_running_folders", None) or []),
     ]
     return any(path_within(root, candidate) for root in roots if str(root or "").strip())
 

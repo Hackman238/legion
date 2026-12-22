@@ -8,7 +8,7 @@ Mutating tools answer `{"status": "accepted", "job": {...}}` and run in the back
 
 ### `list_projects`
 
-List Legion projects available on disk.
+List the projects Legion knows about: temporary and autosaved ones, and the open project. Projects saved elsewhere are not searched for; open them by path.
 
 | Argument | Type | Notes |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ Open a Legion project file.
 
 ### `save_project`
 
-Save the current Legion project to a path.
+Save the current Legion project to a path (the open project then lives there). An existing project at that path is not overwritten; replace=true does so only if the operator started the server with LEGION_MCP_OPERATOR_MODE=1.
 
 | Argument | Type | Notes |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Save the current Legion project to a path.
 
 ### `run_discovery`
 
-Run a quick discovery scan on a target and optionally invoke the shared scheduler.
+Queue the stock nmap service scan of one target and import the results; run_actions follows up with the scheduler. Returns a job like start_nmap_scan: poll get_job, then read list_hosts and list_services.
 
 | Argument | Type | Notes |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Run a quick discovery scan on a target and optionally invoke the shared schedule
 
 ### `start_nmap_scan`
 
-Queue an nmap scan of targets (IPs, CIDRs, hostnames) and import the results. Extra nmap_args go through the engagement policy: status accepted means the scan was queued; blocked or approval_required means it was not (drop the risky arguments or ask the operator).
+Queue an nmap scan of targets (IPs, CIDRs, hostnames) and import the results. nmap_args takes full nmap option names; options that read or write files or disguise the source are refused. The whole scan goes through the engagement policy: status accepted means it was queued; blocked or approval_required means it was not (drop the risky options or ask the operator).
 
 | Argument | Type | Notes |
 | --- | --- | --- |
@@ -256,7 +256,7 @@ Approve and execute a pending approval request. Refused unless the operator star
 
 ### `reject_approval`
 
-Reject a pending approval request.
+Reject a pending approval request. family_action (approval_required, suppressed or blocked) also changes how the command family is treated from now on; an MCP client can only make that stricter.
 
 | Argument | Type | Notes |
 | --- | --- | --- |

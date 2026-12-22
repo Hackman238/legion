@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from app.screenshot_targets import choose_preferred_command_host
 from app.web.runtime_scan_submission import start_job_with_scan_submission
@@ -135,7 +135,10 @@ def start_nmap_scan_job(
         nmap_args: str = "",
         scan_mode: str = "legacy",
         scan_options: Optional[Dict[str, Any]] = None,
+        policy_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
+    """Queue an nmap scan. `policy_check` runs when the job starts and raises to refuse it: a scan an agent asked
+    for may have waited in the queue while a person tightened the policy."""
     normalized_targets = runtime._normalize_targets(targets)
     resolved_nmap_path = str(nmap_path or "nmap").strip() or "nmap"
     resolved_nmap_args = str(nmap_args or "").strip()
@@ -151,10 +154,17 @@ def start_nmap_scan_job(
         "scan_mode": resolved_scan_mode,
         "scan_options": resolved_scan_options,
     }
-    return start_job_with_scan_submission(
-        runtime,
-        "nmap-scan",
-        lambda job_id: runtime._run_nmap_scan_and_import(
+
+    def _run(job_id):
+        if policy_check is not None:
+            try:
+                policy_check()
+            except Exception as exc:
+                runtime._update_scan_submission_status(
+                    job_id=int(job_id or 0), status="failed", result_summary=str(exc),
+                )
+                raise
+        return runtime._run_nmap_scan_and_import(
             normalized_targets,
             discovery=bool(discovery),
             staged=bool(staged),
@@ -164,7 +174,12 @@ def start_nmap_scan_job(
             scan_mode=resolved_scan_mode,
             scan_options=resolved_scan_options,
             job_id=int(job_id or 0),
-        ),
+        )
+
+    return start_job_with_scan_submission(
+        runtime,
+        "nmap-scan",
+        _run,
         payload=payload,
         submission_kind="nmap_scan",
         targets=normalized_targets,

@@ -7,7 +7,8 @@ __pycache__
 .env.*
 *.db
 *.sqlite
-*.legion
+**/*.legion
+**/*-tool-output/
 backup/
 tmp/
 log/

@@ -36,6 +36,11 @@ _COMMAND_SECRET_PATTERNS = (
         r"(?P<prefix>\B--?(?:access-)?token\s+)(?P<value>(?:'[^']*'|\"[^\"]*\"|[^\s;&|)]+))",
         re.IGNORECASE,
     ),
+    # chaos takes its key as `-key`; the command also tests that there is one
+    re.compile(r"(?P<prefix>\B-key\s+)(?P<value>(?:'[^']*'|\"[^\"]*\"|[^\s;&|)]+))"),
+    re.compile(
+        r"(?P<prefix>\btest\s+-n\s+)(?P<value>(?:'[^']*'|\"[^\"]*\"|[^\s;&|)]+))(?=\s*&&\s*command\s+-v\s+chaos\b)"
+    ),
     re.compile(
         r"(?P<prefix>\bBearer\s+)(?P<value>[A-Za-z0-9._~+\\/-]+)",
         re.IGNORECASE,

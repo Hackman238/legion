@@ -6,7 +6,7 @@ Run from the Legion checkout: python3 skills/legion-mcp/scripts/generate_tools_r
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))  # the skill is usually reached through a symlink
 REPO = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir, os.pardir))
 OUTPUT = os.path.join(HERE, os.pardir, "references", "tools.md")
 

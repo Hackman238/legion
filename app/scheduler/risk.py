@@ -1,5 +1,8 @@
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set
+from functools import lru_cache
+from typing import Any, Iterable, List, Optional, Set, Tuple
+
+from app.scheduler.nmap_risk import nmap_command_profile, split_command
 
 
 VALID_RISK_TAGS = {
@@ -41,8 +44,8 @@ RISK_TAG_PATTERNS = {
         r"\bcrackmapexec\b",
         r"\bnxc\b",
         r"\bnetexec\b",
-        r"\bdefault(?:[-_\s]credentials|[-_\s]login|[-_\s]passwords?)\b",
-        r"\b(default|defaults)\b",
+        r"\bdefault(?:[-_\s]credentials|[-_\s]login|[-_\s]passwords?|[-_\s]accounts?)\b",
+        r"(?<=[a-z0-9])[-_]defaults?(?![a-z0-9])",  # wordlists/ssh-default-userpass.txt; not nmap's `default` category
     ],
     "password_spray": [
         r"\bpasswordspray\b",
@@ -57,13 +60,10 @@ RISK_TAG_PATTERNS = {
         r"\bfuzz(?:ing)?\b",
         r"\boverflow\b",
         r"\bslowloris\b",
-        r"script-args=[^\s]*unsafe=1",  # nmap scripts that may crash or lock out the service
     ],
     "network_flooding": [
         r"\bflood\b",
         r"--min-rate\b",
-        r"--max-rate\b",
-        r"\b-T5\b",
         r"\bslowloris\b",
         r"\bmasscan\b",
         r"\bhping3\b",
@@ -108,7 +108,6 @@ RISK_TAG_PATTERNS = {
         r"\bresponder\b",
         r"\bntlmrelayx\b",
         r"--threads?\s+(?:[4-9]\d|\d{3,})\b",
-        r"\b-T5\b",
     ],
     "credential_capture_side_effect": [
         r"\bresponder\b",
@@ -255,6 +254,16 @@ def risk_tags_to_legacy_categories(
     return categories
 
 
+@lru_cache(maxsize=4096)  # the action registry classifies the whole catalog every time it is built
+def _read_command(command: str) -> Tuple[str, Tuple[str, ...]]:
+    """(the text the patterns are matched against, risk tags known from reading the command's nmap calls)."""
+    profile = nmap_command_profile(command)
+    if profile is not None:
+        return profile.text, tuple(sorted(profile.risk_tags))
+    # The words as the shell will see them, next to the command as written: quoting must not hide a tool.
+    return " ".join([command] + (split_command(command) or [])), ()
+
+
 def classify_risk_tags(
         command: str,
         *,
@@ -264,14 +273,15 @@ def classify_risk_tags(
         runner_type: str = "",
 ) -> List[str]:
     service_text = " ".join(str(item or "") for item in list(service_scope or []))
+    command_text, command_tags = _read_command(str(command or ""))
     combined_text = " ".join([
         str(tool_id or ""),
         str(label or ""),
-        str(command or ""),
+        command_text,
         str(service_text or ""),
         str(runner_type or ""),
     ])
-    tags = []
+    tags = list(command_tags)
     for tag, patterns in RISK_TAG_PATTERNS.items():
         for pattern in patterns:
             if re.search(pattern, combined_text, re.IGNORECASE):

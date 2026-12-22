@@ -8,10 +8,22 @@
 # separate, approval-gated actions.
 
 if [ $# -eq 0 ]; then
-    echo "Usage: $0 <IP>"
+    echo "Usage: $0 <IP or hostname>"
     exit 1
 fi
 IP="$1"
+# nbtscan, nmblookup -A and `net -I` take an address, not a name.
+case "$IP" in
+    *[!0-9.]*)
+        if [[ "$IP" != *:* ]] && command -v getent >/dev/null 2>&1; then
+            RESOLVED="$(getent ahostsv4 "$IP" | awk 'NR == 1 { print $1 }')"
+            if [ -n "$RESOLVED" ]; then
+                echo "Resolved ${IP} to ${RESOLVED}"
+                IP="$RESOLVED"
+            fi
+        fi
+        ;;
+esac
 STEP_TIMEOUT="${SMBENUM_STEP_TIMEOUT:-120}"
 
 # coreutils `timeout` is not on stock macOS (Homebrew installs it as gtimeout). Without either, steps run with
@@ -22,6 +34,12 @@ elif command -v gtimeout >/dev/null 2>&1; then
     TIMEOUT_BIN="gtimeout"
 else
     TIMEOUT_BIN=""
+fi
+# Without --foreground, timeout moves each step into a process group of its own, where stopping this wrapper
+# (Legion signals the group it started) does not reach it and the step keeps running. busybox has no such option.
+TIMEOUT_ARGS=()
+if [ -n "$TIMEOUT_BIN" ] && "$TIMEOUT_BIN" --foreground 1 true >/dev/null 2>&1; then
+    TIMEOUT_ARGS=(--foreground)
 fi
 
 run_step() {
@@ -35,7 +53,7 @@ run_step() {
         return 0
     fi
     if [ -n "$TIMEOUT_BIN" ]; then
-        "$TIMEOUT_BIN" "$STEP_TIMEOUT" "$@" </dev/null 2>&1
+        "$TIMEOUT_BIN" ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "$STEP_TIMEOUT" "$@" </dev/null 2>&1
         if [ $? -eq 124 ]; then
             echo "(${tool} timed out after ${STEP_TIMEOUT}s)"
         fi

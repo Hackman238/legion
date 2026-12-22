@@ -5,6 +5,8 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from app.target_validation import require_safe_scan_target
+
 
 def record_bool(value: Any, default: bool = False) -> bool:
     if value is None:
@@ -38,7 +40,7 @@ def normalize_targets(targets: Any) -> List[str]:
         if not key or key in seen:
             continue
         seen.add(key)
-        deduped.append(key)
+        deduped.append(require_safe_scan_target(key))
 
     if not deduped:
         raise ValueError("At least one target is required.")
