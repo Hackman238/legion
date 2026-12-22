@@ -16,6 +16,8 @@ def build_project_bundle_zip(runtime) -> Tuple[str, str]:
         project_file = str(getattr(props, "projectName", "") or "")
         output_folder = str(getattr(props, "outputFolder", "") or "")
         running_folder = str(getattr(props, "runningFolder", "") or "")
+        # Written before a Save As; still the only copy of some tools' output
+        retired_folders = list(getattr(runtime, "_retired_running_folders", None) or [])
         database = getattr(project, "database", None)
     try:
         provider_logs = runtime.get_scheduler_provider_logs(limit=1000)
@@ -89,7 +91,8 @@ def build_project_bundle_zip(runtime) -> Tuple[str, str]:
                 json.dumps(dict(credential_capture_state or {}), indent=2, sort_keys=True),
             )
             zip_add_dir_if_exists(archive, output_folder, f"{root_name}/tool-output")
-            zip_add_dir_if_exists(archive, running_folder, f"{root_name}/running")
+            for folder in (*retired_folders, running_folder):
+                zip_add_dir_if_exists(archive, folder, f"{root_name}/running")
     except Exception:
         try:
             if os.path.isfile(bundle_path):

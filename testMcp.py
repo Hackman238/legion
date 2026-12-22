@@ -57,7 +57,7 @@ if __name__ == "__main__":
     print("\ncall_tool (list_projects) response:")
     print(json.dumps(resp2, indent=2))
 
-    # 3. Call the 'run_discovery' tool (default: localhost)
+    # 3. Call the 'run_discovery' tool (default: localhost). It answers with a queued job; poll get_job for the end.
     req3 = {
         "jsonrpc": "2.0",
         "id": 3,

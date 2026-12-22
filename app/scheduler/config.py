@@ -1,7 +1,9 @@
+import contextlib
 import copy
 import json
 import os
 import tempfile
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
@@ -10,11 +12,18 @@ from app.device_categories import normalize_custom_device_category_rules
 from app.paths import ensure_legion_home, get_scheduler_config_path
 from app.scheduler.policy_engine import VALID_FAMILY_POLICY_STATES
 from app.scheduler.policy import (
+    POLICY_FIELDS,
+    VALID_ENGAGEMENT_PRESETS,
     legacy_goal_profile_from_policy,
     normalize_engagement_policy,
     preset_from_legacy_goal_profile,
 )
 from app.scheduler.runners import normalize_runner_settings
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 DEFAULT_FEATURE_FLAGS = {
     "graph_workspace": True,
@@ -298,40 +307,96 @@ class SchedulerConfigManager:
         self.config_path = config_path or get_default_scheduler_config_path()
         self.secret_store = secret_store or SecretStore()
         self._cache = None
+        self._cache_signature = None  # identifies the file the cache was read from (or written to)
+        self._write_lock = threading.RLock()
+        self._write_depth = 0
         self._legacy_plaintext_secret_refs: Set[str] = set()
         self._legacy_plaintext_secret_values: Dict[str, str] = {}
         self._pending_secret_migration = False
 
+    def _file_signature(self):
+        try:
+            info = os.stat(self.config_path)
+        except OSError:
+            return None
+        return info.st_mtime_ns, info.st_size, info.st_ino
+
+    @contextlib.contextmanager
+    def _exclusive_update(self):
+        """Hold off other writers (threads here, Legion processes sharing LEGION_HOME) for a read-modify-write.
+
+        The web UI and an MCP server usually share one scheduler-ai.json. Without this, two updates at once would
+        each start from the same file and the later one would drop the earlier one's change.
+        """
+        with self._write_lock:
+            handle = -1
+            self._write_depth += 1
+            try:
+                if fcntl is not None and self._write_depth == 1:
+                    try:
+                        # The directory, not the file: saving replaces the file, and a lock would go with it.
+                        handle = os.open(os.path.dirname(os.path.abspath(self.config_path)), os.O_RDONLY)
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                    except OSError:  # no locking on this filesystem: still consistent within the process
+                        pass
+                yield
+            finally:
+                self._write_depth -= 1
+                if handle >= 0:
+                    os.close(handle)
+
     def load(self) -> Dict[str, Any]:
-        if self._cache is not None:
+        """The current configuration, re-read whenever another process has changed the file."""
+        signature = self._file_signature()
+        if self._cache is not None and (signature is None or signature == self._cache_signature):
+            return self._cache
+        # One reload or save at a time: a thread that read the old file must not install it after another one saved.
+        with self._write_lock:
+            return self._reload()
+
+    def _reload(self) -> Dict[str, Any]:
+        signature = self._file_signature()
+        if self._cache is not None and (signature is None or signature == self._cache_signature):
             return self._cache
 
-        if not os.path.exists(self.config_path):
+        if signature is None:
             self.save(dict(DEFAULT_SCHEDULER_CONFIG))
             return self._cache
 
         try:
             with open(self.config_path, "r", encoding="utf-8") as handle:
                 parsed = json.load(handle)
+            if not isinstance(parsed, dict):
+                raise ValueError("not a JSON object")
         except Exception:
+            if self._cache is not None:
+                # Edited into something unreadable while Legion runs: keep what is in force. Falling back to the
+                # defaults here would lift every family a person has blocked.
+                return self._cache
             parsed = dict(DEFAULT_SCHEDULER_CONFIG)
 
         normalized = self._normalize_config(parsed)
         hydrated = self._hydrate_config_secrets(normalized, allow_plaintext_fallback=True)
         self._cache = hydrated
+        self._cache_signature = signature
         if self._pending_secret_migration:
-            self._write_config_file(self._sanitize_config_for_disk(hydrated))
+            self._cache_signature = self._write_config_file(self._sanitize_config_for_disk(hydrated))
         return self._cache
 
     def save(self, config: Dict[str, Any]):
-        normalized = self._normalize_config(config)
-        self._cache = self._hydrate_config_secrets(normalized, allow_plaintext_fallback=False)
-        self._write_config_file(self._sanitize_config_for_disk(self._cache))
+        with self._write_lock:
+            normalized = self._normalize_config(config)
+            hydrated = self._hydrate_config_secrets(normalized, allow_plaintext_fallback=False)
+            # In force only once it is on disk: a change reported as failed must not apply until the next restart.
+            signature = self._write_config_file(self._sanitize_config_for_disk(hydrated))
+            self._cache, self._cache_signature = hydrated, signature
 
     def merge_preferences(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         current = self.load()
         merged = dict(current)
         for key, value in updates.items():
+            if key == "goal_profile" and isinstance(updates.get("engagement_policy"), dict):
+                continue  # the coarse legacy name of the policy sent along with it; the policy decides
             if key == "providers" and isinstance(value, dict):
                 providers = dict(merged.get("providers", {}))
                 for provider_name, provider_config in value.items():
@@ -386,6 +451,11 @@ class SchedulerConfigManager:
                 merged["tool_execution_profiles"] = normalize_tool_execution_profiles(profiles)
             elif key == "engagement_policy" and isinstance(value, dict):
                 policy = dict(merged.get("engagement_policy", {}))
+                named_preset = str(value.get("preset", "") or "").strip().lower()
+                if POLICY_FIELDS <= set(value) or (named_preset in VALID_ENGAGEMENT_PRESETS - {"custom"}):
+                    # A complete policy, or a named standard preset, replaces what was there. Merging would keep
+                    # earlier overrides in force under a preset that does not allow them.
+                    policy = {}
                 for policy_key, policy_value in value.items():
                     if policy_key == "custom_overrides" and isinstance(policy_value, dict):
                         overrides = dict(policy.get("custom_overrides", {}))
@@ -406,8 +476,9 @@ class SchedulerConfigManager:
             elif key == "goal_profile":
                 merged["goal_profile"] = value
                 policy = dict(merged.get("engagement_policy", {}))
-                policy["preset"] = preset_from_legacy_goal_profile(str(value or ""))
-                merged["engagement_policy"] = policy
+                current = normalize_engagement_policy(policy)
+                if current.legacy_goal_profile != str(value or "").strip().lower():
+                    merged["engagement_policy"] = {"preset": preset_from_legacy_goal_profile(str(value or ""))}
             else:
                 merged[key] = value
         return self._normalize_config(merged)
@@ -418,6 +489,7 @@ class SchedulerConfigManager:
         return status
 
     def _write_config_file(self, config: Dict[str, Any]):
+        """Replace the file and return its signature."""
         # Write atomically: readers (e.g. per-upsert device-category classification) must never see a
         # truncated or half-written file.
         config_dir = os.path.dirname(os.path.abspath(self.config_path)) or "."
@@ -429,7 +501,11 @@ class SchedulerConfigManager:
                 json.dump(config, handle, indent=2, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
+            # Taken from our own file before it is moved into place: a write by another process right after the
+            # rename must still look like a change.
+            info = os.stat(handle.name)
             os.replace(handle.name, self.config_path)
+            return info.st_mtime_ns, info.st_size, info.st_ino
         except BaseException:
             try:
                 os.unlink(handle.name)
@@ -484,7 +560,7 @@ class SchedulerConfigManager:
         value = dict(entry or {}) if isinstance(entry, dict) else {}
         resolved_secret_ref = str(value.get("api_key_secret_ref", "") or secret_ref or "").strip()
         resolved_env_var = str(value.get("api_key_env_var", "") or default_env_var or "").strip()
-        raw_secret = str(value.get("api_key", "") or "")
+        raw_secret = self._secret_to_store(value, resolved_env_var)
 
         if raw_secret.strip():
             if self.secret_store.write_available():
@@ -540,6 +616,15 @@ class SchedulerConfigManager:
         sanitized["integrations"] = integrations
         return sanitized
 
+    @staticmethod
+    def _secret_to_store(entry: Dict[str, Any], env_var: str) -> str:
+        """The entry's key, or '' when it is the one in the environment: that is read from there every time, and
+        storing it would fail on a host without a keyring."""
+        raw_secret = str(entry.get("api_key", "") or "")
+        if env_var and raw_secret.strip() == str(os.environ.get(env_var, "") or "").strip():
+            return ""
+        return raw_secret
+
     def _sanitize_secret_entry(
             self,
             entry: Any,
@@ -550,7 +635,7 @@ class SchedulerConfigManager:
         value = dict(entry or {}) if isinstance(entry, dict) else {}
         resolved_secret_ref = str(value.get("api_key_secret_ref", "") or secret_ref or "").strip()
         resolved_env_var = str(value.get("api_key_env_var", "") or default_env_var or "").strip()
-        raw_secret = str(value.get("api_key", "") or "")
+        raw_secret = self._secret_to_store(value, resolved_env_var)
 
         if raw_secret.strip():
             if self.secret_store.write_available():
@@ -573,8 +658,8 @@ class SchedulerConfigManager:
         return value
 
     def update_preferences(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        normalized = self.merge_preferences(updates)
-        self.save(normalized)
+        with self._exclusive_update():
+            self.save(self.merge_preferences(updates))
         return self.load()
 
     def get_mode(self) -> str:
@@ -651,8 +736,6 @@ class SchedulerConfigManager:
         if not family_key or normalized_state not in VALID_FAMILY_POLICY_STATES:
             return self.load()
 
-        config = copy.deepcopy(self.load())  # load() returns the cache; a failed save must not leave it changed
-        families = self.list_family_policies()
         entry = {
             "family_id": family_key,
             "approved_at": datetime.now(timezone.utc).isoformat(),
@@ -665,20 +748,17 @@ class SchedulerConfigManager:
             "reason": str(reason or metadata.get("reason", "")),
         }
 
-        replaced = False
-        for index, item in enumerate(families):
-            if item.get("family_id") != family_key:
-                continue
-            merged = dict(item)
-            merged.update(entry)
-            families[index] = merged
-            replaced = True
-            break
-        if not replaced:
-            families.append(entry)
-
-        config["preapproved_command_families"] = families
-        self.save(config)
+        with self._exclusive_update():
+            config = copy.deepcopy(self.load())  # load() returns the cache; a failed save must not leave it changed
+            families = self.list_family_policies()
+            for index, item in enumerate(families):
+                if item.get("family_id") == family_key:
+                    families[index] = {**item, **entry}
+                    break
+            else:
+                families.append(entry)
+            config["preapproved_command_families"] = families
+            self.save(config)
         return self.load()
 
     def clear_family_policy(self, family_id: str) -> Dict[str, Any]:
@@ -686,12 +766,13 @@ class SchedulerConfigManager:
         family_key = str(family_id or "").strip()
         if not family_key:
             return self.load()
-        config = copy.deepcopy(self.load())
-        families = [item for item in self.list_family_policies() if item.get("family_id") != family_key]
-        if len(families) == len(self.list_family_policies()):
-            return self.load()
-        config["preapproved_command_families"] = families
-        self.save(config)
+        with self._exclusive_update():
+            current = self.list_family_policies()
+            families = [item for item in current if item.get("family_id") != family_key]
+            if len(families) != len(current):
+                config = copy.deepcopy(self.load())
+                config["preapproved_command_families"] = families
+                self.save(config)
         return self.load()
 
     def approve_family(self, family_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:

@@ -34,6 +34,7 @@ APPROVAL_COLUMNS = (
     "evidence_refs",
     "decision_reason",
     "execution_job_id",
+    "timeout_seconds",
 )
 
 logger = logging.getLogger(__name__)
@@ -81,7 +82,8 @@ def _ensure_table_uncached(session):
         "family_policy_state TEXT,"
         "evidence_refs TEXT,"
         "decision_reason TEXT,"
-        "execution_job_id TEXT"
+        "execution_job_id TEXT,"
+        "timeout_seconds INTEGER"
         ")"
     ))
     _ensure_column(session, "scheduler_pending_approval", "risk_tags", "TEXT")
@@ -92,6 +94,7 @@ def _ensure_table_uncached(session):
     _ensure_column(session, "scheduler_pending_approval", "safer_alternative", "TEXT")
     _ensure_column(session, "scheduler_pending_approval", "family_policy_state", "TEXT")
     _ensure_column(session, "scheduler_pending_approval", "evidence_refs", "TEXT")
+    _ensure_column(session, "scheduler_pending_approval", "timeout_seconds", "INTEGER")
     # Indexes last: an indexed column may have been added by a migration just above (legacy projects).
     session.execute(text("CREATE INDEX IF NOT EXISTS ix_scheduler_pending_approval_host_ip ON scheduler_pending_approval (host_ip)"))
     session.execute(text("CREATE INDEX IF NOT EXISTS ix_scheduler_pending_approval_status ON scheduler_pending_approval (status)"))
@@ -128,12 +131,12 @@ def queue_pending_approval(database, record: Dict[str, Any]) -> int:
             "created_at, updated_at, status, host_ip, port, protocol, service, tool_id, label, "
             "command_template, command_family_id, danger_categories, risk_tags, scheduler_mode, goal_profile, "
             "engagement_preset, rationale, policy_decision, policy_reason, risk_summary, safer_alternative, "
-            "family_policy_state, evidence_refs, decision_reason, execution_job_id"
+            "family_policy_state, evidence_refs, decision_reason, execution_job_id, timeout_seconds"
             ") VALUES ("
             ":created_at, :updated_at, :status, :host_ip, :port, :protocol, :service, :tool_id, :label, "
             ":command_template, :command_family_id, :danger_categories, :risk_tags, :scheduler_mode, :goal_profile, "
             ":engagement_preset, :rationale, :policy_decision, :policy_reason, :risk_summary, :safer_alternative, "
-            ":family_policy_state, :evidence_refs, :decision_reason, :execution_job_id"
+            ":family_policy_state, :evidence_refs, :decision_reason, :execution_job_id, :timeout_seconds"
             ")"
         ), {
             "created_at": now,
@@ -161,6 +164,7 @@ def queue_pending_approval(database, record: Dict[str, Any]) -> int:
             "evidence_refs": str(record.get("evidence_refs", "")),
             "decision_reason": str(record.get("decision_reason", "")),
             "execution_job_id": str(record.get("execution_job_id", "")),
+            "timeout_seconds": int(record.get("timeout_seconds", 0) or 0),
         })
         session.commit()
         return int(result.lastrowid or 0)

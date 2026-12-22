@@ -18,10 +18,12 @@ Author(s): Shane Scott (sscott@shanewilliamscott.com), Dmitriy Dubson (d.dubson@
 
 import shlex
 import sys
+import re
 import subprocess
-from typing import Iterable, List
+from typing import Iterable, List, Tuple
 from urllib.parse import urlparse
 
+from app.target_validation import is_safe_host, is_safe_scan_target
 from app.hostsfile import normalize_hostname_alias
 from db.entities.host import hostObj
 
@@ -37,6 +39,55 @@ def _normalize_import_target(raw_target: str) -> str:
             candidate = ""
     normalized = normalize_hostname_alias(candidate)
     return str(normalized or candidate or "").strip().rstrip(".")
+
+
+_OCTET_WILDCARD = re.compile(r"(\d{1,3}(?:\.\d{1,3}){0,2})((?:\.\*){1,3})")
+
+
+def _host_form(target: str) -> str:
+    """The way a host list writes a target, as the plain form the host table and the tools use."""
+    bracketed = re.fullmatch(r"\[([0-9A-Fa-f:.%\w]+)\](?::\d{1,5})?", target)
+    if bracketed:
+        return bracketed.group(1)
+    with_port = re.fullmatch(r"([^:]+):\d{1,5}", target)
+    if with_port:
+        return with_port.group(1)
+    wildcard = _OCTET_WILDCARD.fullmatch(target)
+    if wildcard:  # 192.0.2.* -> 192.0.2.0/24
+        fixed = wildcard.group(1).split(".")
+        if len(fixed) + wildcard.group(2).count("*") == 4:
+            return ".".join(fixed + ["0"] * (4 - len(fixed))) + f"/{8 * len(fixed)}"
+    return target
+
+
+def split_target_line(line: str) -> List[str]:
+    """The targets on one line of a target list: comments dropped, `a, b` split, URLs reduced to their host."""
+    text = re.split(r"(?:^|\s)#", str(line or ""), maxsplit=1)[0].strip()
+    if not text:
+        return []
+    # A URL may contain commas, and so may an octet list such as 192.0.2.1,3, which nmap understands.
+    # Splitting one (192.0.2,3.1 is .2.1 and .3.1) would name other people's addresses, so all-numeric text is only
+    # split when every part is a complete address or network by itself.
+    parts = [text]
+    if "://" not in text:
+        pieces = text.split(",")
+        numeric = re.fullmatch(r"[\d.*,/\s-]+", text)
+        if not numeric or all(piece.count(".") == 3 for piece in pieces if piece.strip()):
+            parts = pieces
+    return [target for target in (_host_form(_normalize_import_target(part)) for part in parts) if target]
+
+
+def read_target_file(filename: str) -> Tuple[List[str], List[str]]:
+    """(targets nmap can scan, entries that are not targets) from a target list, without duplicates."""
+    targets: List[str] = []
+    refused: List[str] = []
+    with open(filename, "r", encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            for target in split_target_line(line):
+                chosen = targets if is_safe_scan_target(target) else refused
+                if target not in chosen:
+                    chosen.append(target)
+    return targets, refused
 
 
 _IMPORT_LOOKUP_CHUNK = 400  # each chunk is bound twice (ip and hostname): stay under SQLite's 999-parameter limit
@@ -78,10 +129,13 @@ def import_targets(session, hostRepository, targets: Iterable[str]) -> List[str]
     candidates: List[str] = []
     seen = set()
     for raw_target in list(targets or []):
-        target = _normalize_import_target(raw_target)
+        target = _host_form(_normalize_import_target(raw_target))
         if not target or target in seen:
             continue
         seen.add(target)
+        if not is_safe_host(target):
+            print(f"Warning: skipping {target[:80]!r}: not an IP address, network or host name.", file=sys.stderr)
+            continue
         candidates.append(target)
     if not candidates:
         return []
@@ -184,23 +238,25 @@ def build_hosts_export(database) -> List[dict]:
         session.close()
 
 
-def import_targets_from_textfile(session, hostRepository, filename):
+def import_targets_from_textfile(session, hostRepository, filename, skipped=None):
     """
     Import targets (hostnames, subnets, IPs, etc.) from a text file into the database.
-    Each line is treated as a target.
+    Each line is a target or a comma-separated list. Entries that cannot be a host are appended to ``skipped``.
     """
-    raw_targets = []
     try:
-        with open(filename, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                raw_targets.append(line)
+        targets, refused = read_target_file(filename)
     except FileNotFoundError:
         print(f"Error: input file '{filename}' not found.", file=sys.stderr)
         return 0
     except OSError as exc:
         print(f"Error opening input file '{filename}': {exc}", file=sys.stderr)
         return 0
-    return len(import_targets(session, hostRepository, raw_targets))
+    refused.extend(target for target in targets if not is_safe_host(target))
+    for target in refused:
+        print(f"Warning: skipping {target[:80]!r}: not an IP address, network or host name.", file=sys.stderr)
+    if skipped is not None:
+        skipped.extend(refused)
+    return len(import_targets(session, hostRepository, [target for target in targets if is_safe_host(target)]))
 
 def is_wsl():
     try:

@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, Optional
 
 from app.pipettes import find_pipette
-from app.scheduler.approvals import list_pending_approvals
+from app.scheduler.approvals import ensure_scheduler_approval_table, list_pending_approvals
 from app.scheduler.family import build_command_family_id
-from app.scheduler.planner import ScheduledAction, SchedulerPlanner
+from app.scheduler.models import infer_runner_type
+from app.scheduler.planner import ScheduledAction
 from app.scheduler.policy_engine import evaluate_policy_for_risk_tags
 from app.scheduler.risk import classify_risk_tags
+from app.scheduler.runners import ContainerRunner
 from app.screenshot_targets import apply_preferred_target_placeholders
 from app.settings import AppSettings, Settings
+from app.target_validation import require_safe_host, require_safe_port, require_safe_protocol
 from app.timing import getTimestamp
+from app.web.runtime_scheduler_approval_execution import active_execution_job_for_approval
 from app.web.runtime_tool_catalog import (
     get_workspace_tool_targets,
     get_workspace_tools,
@@ -42,34 +47,23 @@ def find_command_template_for_tool(runtime, settings: Settings, tool_id: str) ->
     return str(action[2])
 
 
-def runner_type_for_tool(runtime, tool_id: str, command_template: str = "") -> str:
-    normalized_tool = str(tool_id or "").strip().lower()
-    if not normalized_tool and not str(command_template or "").strip():
+def runner_type_for_tool(runtime, tool_id: str) -> str:
+    _ = runtime
+    if find_pipette(tool_id) is not None:
         return "local"
-    try:
-        registry = SchedulerPlanner.build_action_registry(runtime._get_settings(), dangerous_categories=[])
-        spec = registry.get_by_tool_id(normalized_tool)
-        if spec is not None and str(getattr(spec, "runner_type", "") or "").strip():
-            return str(spec.runner_type).strip().lower()
-    except Exception:
-        pass
-    if normalized_tool in {"screenshooter", "x11screen"}:
-        return "browser"
-    if normalized_tool in {"responder", "ntlmrelayx"}:
-        return "manual"
-    text = " ".join([normalized_tool, str(command_template or "")]).lower()
-    if any(token in text for token in ("manual", "operator", "clipboard")):
-        return "manual"
-    return "local"
+    return infer_runner_type(tool_id)
 
 
 def runner_type_for_approval_item(runtime, item: Optional[Dict[str, Any]]) -> str:
     payload = item if isinstance(item, dict) else {}
-    return runner_type_for_tool(
-        runtime,
-        str(payload.get("tool_id", "") or ""),
-        str(payload.get("command_template", "") or ""),
-    )
+    declared = runner_type_for_tool(runtime, str(payload.get("tool_id", "") or ""))
+    return "manual" if declared == "manual" or runner_preference(runtime) == "manual" else declared
+
+
+def runner_preference(runtime) -> str:
+    with runtime._lock:
+        policy = runtime._load_engagement_policy_locked(persist_if_missing=True)
+    return str((policy or {}).get("runner_preference", "") or "").strip().lower()
 
 
 def build_command(
@@ -83,7 +77,8 @@ def build_command(
 ):
     project = runtime._require_active_project()
     running_folder = project.properties.runningFolder
-    outputfile = os.path.join(running_folder, f"{getTimestamp()}-{tool_id}-{host_ip}-{port}")
+    host_token = re.sub(r"[^\w.:-]", "_", str(host_ip or ""))  # an imported range such as 10.0.0.0/24 is one name
+    outputfile = os.path.join(running_folder, f"{getTimestamp()}-{tool_id}-{host_token}-{port}")
     outputfile = os.path.normpath(outputfile).replace("\\", "/")
 
     command = str(template or "")
@@ -145,13 +140,19 @@ def start_tool_run_job(
         tool_id: str,
         timeout: int = 300,
         parameters: Optional[Dict[str, Any]] = None,
+        governed: bool = False,
 ) -> Dict[str, Any]:
+    """Queue a tool run. `governed` runs (asked for by an agent) are checked against the policy again when the job
+    starts: it may have been tightened, or the tool blocked, while the job waited."""
     resolved_host_ip = str(host_ip or "").strip()
     resolved_port = str(port or "").strip()
     resolved_protocol = str(protocol or "tcp").strip().lower() or "tcp"
     resolved_tool_id = str(tool_id or "").strip()
     if not resolved_host_ip or not resolved_port or not resolved_tool_id:
         raise ValueError("host_ip, port and tool_id are required.")
+    require_safe_host(resolved_host_ip)
+    require_safe_port(resolved_port)
+    require_safe_protocol(resolved_protocol)
     pipette = find_pipette(resolved_tool_id)
     resolved_parameters = (
         pipette.validate_parameter_values(parameters)
@@ -180,6 +181,7 @@ def start_tool_run_job(
             timeout=int(timeout),
             parameters=resolved_parameters,
             job_id=int(job_id or 0),
+            governed=bool(governed),
         ),
         payload=payload,
     )
@@ -203,7 +205,19 @@ def evaluate_command_policy(runtime, command: str, *, tool_id: str = "", label: 
         decision = evaluate_policy_for_risk_tags(
             risk_tags, runtime._load_engagement_policy_locked(persist_if_missing=True),
         )
-    return _policy_view(decision)
+        return _manual_runner_verdict(runtime, _policy_view(decision), tool_id)
+
+
+def _manual_runner_verdict(runtime, verdict: Dict[str, Any], tool_id: str) -> Dict[str, Any]:
+    """Nothing an agent asks for starts by itself when a person is meant to run it: tools that are always run by
+    hand (responder, ntlmrelayx) and, under runner_preference=manual, every tool."""
+    if verdict["state"] == "allowed" and runner_type_for_tool(runtime, tool_id) == "manual":
+        verdict["state"] = "approval_required"
+        verdict["reason"] = f"{tool_id} is run by a person, not started by Legion"
+    elif verdict["state"] == "allowed" and runner_preference(runtime) == "manual":
+        verdict["state"] = "approval_required"
+        verdict["reason"] = "runner_preference is manual: a person runs every tool in this engagement"
+    return verdict
 
 
 def evaluate_tool_run_policy(
@@ -242,7 +256,7 @@ def evaluate_tool_run_policy(
             runtime._load_engagement_policy_locked(persist_if_missing=True),
             family_policy_state=family_state,
         )
-    verdict = _policy_view(decision)
+        verdict = _manual_runner_verdict(runtime, _policy_view(decision), tool_id)
     verdict.update({
         "tool_id": str(tool_id),
         "label": label,
@@ -259,17 +273,26 @@ def queue_tool_run_approval(
         port: str,
         protocol: str,
         verdict: Dict[str, Any],
+        timeout: int = 0,
         requested_by: str = "mcp",
 ) -> int:
     """Queue a requested tool run as a pending approval; approving it runs it through the usual approval flow.
 
-    Asking again for a run that is already waiting returns the existing approval: a caller that retries (or
-    re-asks to see whether it was approved) must not stack up copies that would each run the tool.
+    Asking again for a run that is waiting, or approved and being run, returns the existing approval: a caller that
+    retries (or re-asks to see whether it was approved) must not stack up copies that would each run the tool.
     """
     resolved_protocol = str(protocol or "tcp").strip().lower() or "tcp"
     with runtime._lock:
         project = runtime._require_active_project()
-        for item in list_pending_approvals(project.database, limit=1000, status="pending", host_ip=str(host_ip)):
+        ensure_scheduler_approval_table(project.database)
+        for item in list_pending_approvals(project.database, limit=None, host_ip=str(host_ip)):
+            status = str(item.get("status", "") or "").strip().lower()
+            if status != "pending" and not (
+                    # Without a live job nothing will ever run it (stopped, crashed, or approved for a person to
+                    # run), and it is no longer listed for anyone to decide.
+                    status in {"approved", "running"} and active_execution_job_for_approval(runtime, item) is not None
+            ):
+                continue
             if (
                     str(item.get("tool_id", "")) == str(verdict.get("tool_id", ""))
                     and str(item.get("port", "")) == str(port)
@@ -277,6 +300,16 @@ def queue_tool_run_approval(
                     and str(item.get("command_template", "")) == str(verdict.get("command_template", ""))
             ):
                 return int(item.get("id", 0) or 0)
+        return _insert_tool_run_approval(
+            runtime, host_ip=str(host_ip), port=str(port), protocol=resolved_protocol, verdict=verdict,
+            timeout=int(timeout or 0), requested_by=requested_by,
+        )
+
+
+def _insert_tool_run_approval(
+        runtime, *, host_ip: str, port: str, protocol: str, verdict: Dict[str, Any], timeout: int, requested_by: str,
+) -> int:
+    resolved_protocol = protocol
     service_name = str(runtime._service_name_for_target(str(host_ip), str(port), resolved_protocol) or "")
     decision = ScheduledAction.from_legacy_fields(
         tool_id=str(verdict.get("tool_id", "")),
@@ -300,6 +333,7 @@ def queue_tool_run_approval(
     )
     return int(runtime._queue_scheduler_approval(
         decision, str(host_ip), str(port), resolved_protocol, service_name, str(verdict.get("command_template", "")),
+        timeout=timeout,
     ))
 
 
@@ -312,9 +346,17 @@ def run_manual_tool(
         timeout: int,
         parameters: Optional[Dict[str, Any]] = None,
         job_id: int = 0,
+        governed: bool = False,
 ):
     with runtime._lock:
         runtime._require_active_project()
+        if governed:
+            verdict = evaluate_tool_run_policy(runtime, tool_id, protocol, parameters)
+            if verdict["state"] != "allowed":
+                raise PermissionError(
+                    f"Not run: the engagement policy no longer allows {tool_id} ({verdict['state']}: "
+                    f"{verdict['reason']})."
+                )
         settings = runtime._get_settings()
         action = runtime._find_port_action(settings, tool_id)
         if action is None:
@@ -326,6 +368,20 @@ def run_manual_tool(
         if pipette is not None:
             template = pipette.command_template_for_values(parameters)
         command, outputfile = runtime._build_command(template, host_ip, port, protocol, tool_id)
+        result = {
+            "tool_id": tool_id,
+            "label": label,
+            "host_ip": host_ip,
+            "port": str(port),
+            "protocol": str(protocol),
+            "command": command,
+            "outputfile": outputfile,
+        }
+        if governed and runner_preference(runtime) == "container":
+            command, reason = _container_command(runtime, command)
+            if reason:
+                return {**result, "executed": False, "reason": reason, "process_id": 0}
+            result["command"] = command
 
     executed, reason, process_id = runtime._run_command_with_tracking(
         tool_name=tool_id,
@@ -339,15 +395,17 @@ def run_manual_tool(
         job_id=int(job_id or 0),
     )
 
-    return {
-        "tool_id": tool_id,
-        "label": label,
-        "host_ip": host_ip,
-        "port": str(port),
-        "protocol": str(protocol),
-        "command": command,
-        "outputfile": outputfile,
-        "executed": bool(executed),
-        "reason": reason,
-        "process_id": process_id,
-    }
+    return {**result, "executed": bool(executed), "reason": reason, "process_id": process_id}
+
+
+def _container_command(runtime, command: str):
+    """(the command wrapped for the configured container, reason it cannot be), as the scheduler would run it."""
+    config = runtime.scheduler_config
+    if not config.is_feature_enabled("optional_runners"):
+        return command, ""
+    properties = runtime._require_active_project().properties
+    return ContainerRunner(config.load().get("runners", {})).build_wrapped_command(
+        command,
+        mount_paths=[properties.runningFolder, properties.outputFolder],
+        workdir=os.getcwd(),
+    )

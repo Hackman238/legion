@@ -529,14 +529,10 @@ if __name__ == "__main__":
         nmap_failed = False
         if args.staged_scan or args.discovery:
             # Scan the same normalised targets that were imported (URLs become hostnames, comments are dropped).
-            from app.cli_utils import _normalize_import_target
+            from app.cli_utils import read_target_file
             from app.settings import AppSettings, Settings
-            targets = []
-            with open(args.input_file, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    t = _normalize_import_target(line)
-                    if t and t not in targets:
-                        targets.append(t)
+            # A line that is not a target would reach nmap as an option (`-oN /some/file`), so those are left out.
+            targets, _refused = read_target_file(args.input_file)
             targets_str = " ".join(targets)
             headless_settings = Settings(AppSettings())
             configured_nmap = str(headless_settings.tools_path_nmap or "").strip()

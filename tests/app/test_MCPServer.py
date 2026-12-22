@@ -42,7 +42,15 @@ class DummyMCPRuntime:
         self.last_calls.append(("get_engagement_policy",))
         return dict(self.policy)
 
-    def set_engagement_policy(self, updates):
+    def set_engagement_policy(self, updates, *, tighten_only=False):
+        from app.scheduler.policy import normalize_engagement_policy
+        from app.scheduler.policy_engine import policy_loosenings
+        from app.web.runtime_scheduler_policy_config import PolicyLooseningError, merge_engagement_policy_payload
+
+        loosened = policy_loosenings(
+            self.policy, normalize_engagement_policy(merge_engagement_policy_payload(self.policy, updates)))
+        if tighten_only and loosened:
+            raise PolicyLooseningError(loosened)
         self.last_calls.append(("set_engagement_policy", dict(updates or {})))
         self.policy.update(dict(updates or {}))
         return dict(self.policy)
@@ -61,8 +69,9 @@ class DummyMCPRuntime:
         )
         return {"approval": {"id": int(approval_id), "status": "approved"}, "job": {"id": 9} if run_now else None}
 
-    def reject_scheduler_approval(self, approval_id, reason="", family_action=""):
-        self.last_calls.append(("reject_scheduler_approval", int(approval_id), str(reason), str(family_action)))
+    def reject_scheduler_approval(self, approval_id, reason="", family_action="", tighten_only=False):
+        self.last_calls.append((
+            "reject_scheduler_approval", int(approval_id), str(reason), str(family_action), bool(tighten_only)))
         return {"id": int(approval_id), "status": "rejected"}
 
     def get_evidence_graph(self, filters=None):
@@ -142,16 +151,6 @@ class DummyMCPRuntime:
         )
         return {"annotation_id": annotation_id or "annotation-1", "target_ref": target_ref, "body": body}
 
-    def run_governed_discovery(self, target, *, run_actions=False):
-        self.last_calls.append(("run_governed_discovery", str(target), bool(run_actions)))
-        return {
-            "target": str(target),
-            "run_actions": bool(run_actions),
-            "project": dict(self.project),
-            "results": [{"id": 1, "ip": str(target)}],
-            "services": [],
-            "scan": {"targets": [str(target)], "run_actions": bool(run_actions)},
-        }
 
 
 class MCPServerTest(unittest.TestCase):
@@ -252,11 +251,20 @@ class MCPServerTest(unittest.TestCase):
         )
         self.assertEqual("focus this node", annotation["annotation"]["body"])
 
-    def test_run_discovery_delegates_to_governed_runtime_path(self):
-        payload = self._call_tool("run_discovery", {"target": "10.0.0.5", "run_actions": True})
-        self.assertEqual("10.0.0.5", payload["target"])
-        self.assertTrue(payload["run_actions"])
-        self.assertIn(("run_governed_discovery", "10.0.0.5", True), self.runtime.last_calls)
+    def test_scan_tools_pass_on_whether_approvals_are_delegated(self):
+        from app.web.services.scan_service import ScanService
+
+        for operator_mode in ("", "1"):
+            with mock.patch.dict(os.environ, {"LEGION_MCP_OPERATOR_MODE": operator_mode}), \
+                    mock.patch.object(ScanService, "start_governed_nmap_scan", autospec=True,
+                                      return_value={"status": "accepted"}) as scan:
+                self._call_tool("start_nmap_scan", {"targets": ["10.0.0.5"], "nmap_args": "-T5"})
+                self._call_tool("run_discovery", {"target": "10.0.0.5", "run_actions": True})
+            direct, discovery = scan.call_args_list
+            self.assertEqual({"targets": ["10.0.0.5"], "nmap_args": "-T5"}, direct.args[1])
+            self.assertEqual({"targets": ["10.0.0.5"], "run_actions": True}, discovery.args[1])
+            for call in (direct, discovery):
+                self.assertEqual({"approvals_delegated": bool(operator_mode)}, call.kwargs)
 
     def test_run_discovery_uses_scan_service_boundary(self):
         from app.web.services.scan_service import ScanService

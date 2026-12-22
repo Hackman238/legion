@@ -4,6 +4,8 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from app.paths import tool_working_directory
+
 
 VALID_RUNNER_TYPES = {"local", "container", "browser", "manual", "auto"}
 
@@ -118,6 +120,15 @@ def resolve_runner_selection(
     declared = _normalize_runner_type(action_runner_type, "local")
     preferred = _normalize_runner_type(runner_preference, "auto" if str(runner_preference or "").strip().lower() == "auto" else "local")
 
+    # Manual means a person runs everything, screenshots included, so it outranks the action's own runner.
+    if preferred == "manual":
+        return RunnerSelection(
+            declared_runner_type=declared,
+            requested_runner_preference=preferred,
+            effective_runner_type="manual",
+            reason="project policy requires manual execution",
+        )
+
     if declared in {"browser", "manual"}:
         if declared == "browser" and not allow_optional_runners:
             return RunnerSelection(
@@ -141,14 +152,6 @@ def resolve_runner_selection(
             requested_runner_preference=preferred,
             effective_runner_type="container",
             reason="project policy prefers container execution",
-        )
-
-    if preferred == "manual":
-        return RunnerSelection(
-            declared_runner_type=declared,
-            requested_runner_preference=preferred,
-            effective_runner_type="manual",
-            reason="project policy requires manual execution",
         )
 
     return RunnerSelection(
@@ -220,7 +223,10 @@ class ContainerRunner:
         if not image:
             return "", "skipped: container image not configured"
 
-        resolved_workdir = str(container.get("workdir", "") or workdir or "").strip()
+        # Like a local run: a command naming bundled files (./scripts/...) starts in the install directory.
+        resolved_workdir = str(
+            container.get("workdir", "") or tool_working_directory(rendered_command) or workdir or ""
+        ).strip()
         mounts = list(_mountable_paths(mount_paths or []))
         if bool(container.get("mount_workspace_paths", True)):
             cwd = os.getcwd()

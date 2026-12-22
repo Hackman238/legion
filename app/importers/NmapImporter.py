@@ -24,6 +24,7 @@ from sqlalchemy import func, or_, text
 from app.actions.updateProgress import AbstractUpdateProgressObservable
 from app.hostsfile import add_temporary_host_alias
 from app.logging.legionLog import getAppLogger
+from app.target_validation import is_safe_host
 from app.nmap_enrichment import (
     infer_hostname_from_nmap_data,
     infer_os_from_service_inventory,
@@ -413,6 +414,11 @@ class NmapImporter:
             if addressless:
                 self.tsLog(f"Skipping {len(addressless)} host entr{'y' if len(addressless) == 1 else 'ies'} without an address.")
                 allHosts = [h for h in allHosts if str(getattr(h, 'ip', '') or '').strip()]
+            # The address is pasted into tool command lines later, so it has to be one.
+            unusable = [h for h in allHosts if not is_safe_host(h.ip)]
+            if unusable:
+                self.tsLog(f"Skipping {len(unusable)} host entr{'y' if len(unusable) == 1 else 'ies'} whose address is not an address.")
+                allHosts = [h for h in allHosts if is_safe_host(h.ip)]
             hostCount = len(allHosts)
             if hostCount == 0:  # to fix a division by zero if we ran nmap on one host
                 hostCount = 1

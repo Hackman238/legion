@@ -6,6 +6,9 @@ import re
 import shutil
 from typing import Any, Dict, List
 
+import psutil
+from sqlalchemy import text as sql_text
+
 from app.core.common import getTempFolder
 from app.paths import get_legion_autosave_dir
 from app.web import runtime_jobs as web_runtime_jobs
@@ -164,6 +167,9 @@ def open_project(runtime, path: str) -> Dict[str, Any]:
                 "Stop running jobs first."
             )
         previous_project = getattr(runtime.logic, "activeProject", None)
+        if previous_project is not None and _current_project_path(runtime) == project_path:
+            # Already open. Closing it as "the previous project" would delete a temporary one while it is in use.
+            return get_project_details(runtime)
         opened_project = None
         try:
             project_manager = getattr(runtime.logic, "projectManager", None)
@@ -240,6 +246,13 @@ def save_project_as_impl(runtime, project_path: str, replace: bool = True) -> Di
 
         with runtime._lock:
             runtime.logic.activeProject = saved_project
+            # Artifacts of earlier runs are still served from the old running folder; it goes when this project
+            # is closed.
+            old_running_folder = str(getattr(source_project.properties, "runningFolder", "") or "")
+            if old_running_folder and old_running_folder != str(getattr(saved_project.properties, "runningFolder", "") or ""):
+                runtime._retired_running_folders = [
+                    *(getattr(runtime, "_retired_running_folders", None) or []), old_running_folder,
+                ]
             # Requests use the new project from here on. Release the source database now if no other job is
             # running; otherwise job types outside the scan guard above (screenshot refresh, capture sessions, ...)
             # may still hold the old project's repositories, so it is retired and released once jobs go idle
@@ -328,7 +341,46 @@ def close_active_project(runtime):
     runtime.logic.activeProject = None
 
 
+def temporary_project_has_content(project) -> bool:
+    """Whether a temporary project holds anything worth keeping: hosts, tool runs, requests, scan history."""
+    session = project.database.session()
+    try:
+        for table in ("hostObj", "process", "scheduler_pending_approval", "scheduler_scan_submission"):
+            try:
+                if session.execute(sql_text(f'SELECT 1 FROM "{table}" LIMIT 1')).first() is not None:
+                    return True
+            except Exception:
+                session.rollback()  # some tables only exist once they were needed
+    finally:
+        session.close()
+    return False
+
+
 def close_project_instance(runtime, project) -> None:
+    """Close a project that is being replaced by another one.
+
+    A temporary project is deleted when it closes, but not while it holds results nobody saved: that one stays in
+    the project list. The running folder goes either way; files tools left there move to the output folder of a
+    project that is kept, because for some tools they are the only copy of the result.
+    """
+    keep_files = False
+    try:
+        keep_files = bool(project.properties.isTemporary) and temporary_project_has_content(project)
+    except Exception:
+        pass
+    if keep_files:
+        try:
+            project.properties = project.properties._replace(isTemporary=False)
+        except Exception:
+            return
+    folders = _take_retired_running_folders(runtime)
+    try:
+        if not project.properties.isTemporary:
+            keep_tool_files(project, [*folders, str(project.properties.runningFolder or "")])
+    except Exception:
+        folders = []  # not moved: leave them where they are
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
     try:
         db = getattr(project, "database", None)
         if db and hasattr(db, "dispose"):
@@ -340,6 +392,52 @@ def close_project_instance(runtime, project) -> None:
         runtime.logic.projectManager.closeProject(project)
     except Exception:
         pass
+
+
+def keep_tool_files(project, running_folders: List[str]) -> None:
+    """Move what is left in the running folders to the project's output folder, under the name it reopens with."""
+    properties = project.properties
+    project_file = str(properties.projectName or "")
+    output_folder = str(properties.outputFolder or "")
+    expected = f"{os.path.splitext(project_file)[0]}-tool-output"  # where opening the file will look
+    if output_folder and output_folder != expected and os.path.isdir(output_folder) and not os.path.exists(expected):
+        # A temporary project's folder has a random name of its own, so reopening it would not find it.
+        shutil.move(output_folder, expected)
+        project.properties = properties._replace(outputFolder=expected)
+        output_folder = expected
+        for wordlist in (properties.usernamesWordList, properties.passwordWordList):
+            wordlist.filename = os.path.join(expected, os.path.basename(str(wordlist.filename)))
+    if not output_folder:
+        return
+    known = {name for _path, _folders, names in os.walk(output_folder) for name in names}
+    target = os.path.join(output_folder, "tool-files")
+    for folder in running_folders:
+        for path, _folders, names in os.walk(folder):
+            for name in names:
+                if name not in known:  # imported nmap reports are copied there when they are imported
+                    os.makedirs(target, exist_ok=True)
+                    shutil.move(os.path.join(path, name), os.path.join(target, name))
+                    known.add(name)
+
+
+def is_open_elsewhere(project_path: str) -> bool:
+    """Whether another process of this user has the project file open (best effort: only as far as the OS tells)."""
+    target = os.path.realpath(str(project_path or ""))
+    for process in psutil.process_iter():
+        if process.pid == os.getpid():
+            continue
+        try:
+            if any(os.path.realpath(item.path) == target for item in process.open_files()):
+                return True
+        except (psutil.Error, OSError):
+            continue
+    return False
+
+
+def _take_retired_running_folders(runtime) -> List[str]:
+    folders = list(getattr(runtime, "_retired_running_folders", None) or [])
+    runtime._retired_running_folders = []
+    return folders
 
 
 def _current_project_path(runtime) -> str:

@@ -2610,8 +2610,31 @@ function getSelectedPassiveCaptureDuration() {
     return allowed.has(raw) ? raw : 15;
 }
 
+// The policy in force, as last loaded from or saved to the server. A preset can be tightened field by field, so the
+// wizards (which only offer the preset) must send this back unchanged unless a different preset is picked.
+let savedEngagementPolicy = null;
+
+function savedEngagementPolicyForPreset(preset) {
+    return savedEngagementPolicy && String(savedEngagementPolicy.preset || "").trim().toLowerCase() === preset
+        ? savedEngagementPolicy
+        : null;
+}
+
+// Whether a wizard's policy choice differs from what the page showed. If not, the wizard sends no policy at all: the
+// one in force may have been changed since, by an agent, the API or another tab.
+function engagementPolicyChoiceChanged(preset, scope = null, intent = null) {
+    const shown = savedEngagementPolicyForPreset(preset);
+    return !shown
+        || (scope !== null && scope !== shown.scope)
+        || (intent !== null && intent !== shown.intent);
+}
+
 function buildEngagementPolicyForPresetSelection(preset, options = {}) {
     const normalizedPreset = String(preset || "internal_recon").trim().toLowerCase();
+    const savedPolicy = savedEngagementPolicyForPreset(normalizedPreset);
+    if (savedPolicy) {
+        return normalizeEngagementPolicyPayload(savedPolicy, normalizedPreset);
+    }
     if (normalizedPreset !== "custom") {
         return normalizeEngagementPolicyPayload(
             defaultEngagementPolicyForPreset(normalizedPreset),
@@ -2962,8 +2985,17 @@ async function applyStartupSchedulerStep() {
     const preset = String(getValue("startup-scheduler-goal") || "internal_recon").trim().toLowerCase();
     const presetDefaults = defaultEngagementPolicyForPreset(preset);
     const provider = getValue("startup-scheduler-provider") || "none";
+    const policyChanged = engagementPolicyChoiceChanged(
+        preset,
+        preset === "custom" ? getValue("startup-engagement-scope-select") : null,
+        preset === "custom" ? getValue("startup-engagement-intent-select") : null,
+    );
+    await refreshSavedEngagementPolicy();
+    const savedPolicy = savedEngagementPolicyForPreset(preset) || {custom_overrides: {}};
     const engagementPolicy = normalizeEngagementPolicyPayload(
         {
+            ...savedPolicy,
+            legacy_goal_profile: "",
             preset,
             scope: preset === "custom"
                 ? getValue("startup-engagement-scope-select")
@@ -2971,16 +3003,14 @@ async function applyStartupSchedulerStep() {
             intent: preset === "custom"
                 ? getValue("startup-engagement-intent-select")
                 : presetDefaults.intent,
-            custom_overrides: {},
         },
         preset,
     );
-    const updates = {
-        mode,
-        goal_profile: legacyGoalProfileFromEngagementPolicy(engagementPolicy),
-        engagement_policy: engagementPolicy,
-        provider,
-    };
+    const updates = {mode, provider};
+    if (policyChanged) {
+        updates.goal_profile = legacyGoalProfileFromEngagementPolicy(engagementPolicy);
+        updates.engagement_policy = engagementPolicy;
+    }
 
     if (provider === "lm_studio") {
         const baseUrl = getValue("provider-lmstudio-baseurl").trim() || "http://127.0.0.1:1234/v1";
@@ -3012,14 +3042,9 @@ async function applyStartupSchedulerStep() {
 
     await postJson("/api/scheduler/preferences", updates);
 
-    setValue("scheduler-mode-select", mode);
-    setValue("scheduler-goal-select", engagementPolicy.preset || preset);
-    setValue("engagement-scope-select", engagementPolicy.scope || "internal");
-    setValue("engagement-intent-select", engagementPolicy.intent || "recon");
-    syncEngagementPresetControls();
-    setValue("scheduler-provider-select", provider);
-    startupWizardState.summary.scheduler = `${mode} / ${engagementPolicy.preset || preset} (${engagementPolicy.scope}/${engagementPolicy.intent}) / provider=${provider}`;
     await loadSchedulerPreferences();
+    const inForce = savedEngagementPolicy || engagementPolicy;
+    startupWizardState.summary.scheduler = `${mode} / ${inForce.preset} (${inForce.scope}/${inForce.intent}) / provider=${provider}`;
 }
 
 async function startupWizardNextAction() {
@@ -4988,8 +5013,9 @@ async function pushProjectAiReportAction(event) {
     }
 }
 
-function openSchedulerSettingsAction() {
+async function openSchedulerSettingsAction() {
     closeRibbonMenus();
+    await loadSchedulerPreferences();  // the form saves what it shows, so it has to show what is in force
     setSchedulerModalOpen(true);
 }
 
@@ -6337,8 +6363,18 @@ function renderJobs(jobs) {
         const warnings = Array.isArray(job?.result?.warnings) ? job.result.warnings.filter(Boolean) : [];
         const errorText = String(job?.error || "");
         const cancelReason = String(job?.cancel_reason || "").trim();
+        const skipped = Array.isArray(job?.result?.skipped) ? job.result.skipped : [];
+        const skippedCount = Number(job?.result?.skipped_count || skipped.length);
+        const skippedText = skippedCount
+            ? `${skippedCount} entr${skippedCount === 1 ? "y" : "ies"} not imported (not a single host or network): ${skipped.slice(0, 5).join(", ")}${skippedCount > 5 ? ", ..." : ""}`
+            : "";
+        const notExecutedText = job?.result?.executed === false && status === "completed"
+            ? `Not run: ${job.result.reason || "no reason given"}`
+            : "";
         const diagnostic = errorText
             || (warnings.length ? warnings.join(" | ") : "")
+            || skippedText
+            || notExecutedText
             || (cancelRequested ? (cancelReason || "stop requested") : "");
         tr.appendChild(makeCell(diagnostic));
         const actionsCell = document.createElement("td");
@@ -7047,6 +7083,48 @@ function renderHostDetail(payload) {
     setText("host-screenshot-count", screenshots.length);
 }
 
+function readEngagementPolicyControls() {
+    return {
+        preset: String(getValue("scheduler-goal-select") || "internal_recon").trim().toLowerCase(),
+        scope: getValue("engagement-scope-select"),
+        intent: getValue("engagement-intent-select"),
+        allow_exploitation: getChecked("engagement-allow-exploitation"),
+        allow_lateral_movement: getChecked("engagement-allow-lateral"),
+        credential_attack_mode: getValue("engagement-credential-mode"),
+        lockout_risk_mode: getValue("engagement-lockout-mode"),
+        stability_risk_mode: getValue("engagement-stability-mode"),
+        detection_risk_mode: getValue("engagement-detection-mode"),
+        approval_mode: getValue("engagement-approval-mode"),
+        runner_preference: getValue("engagement-runner-preference"),
+        noise_budget: getValue("engagement-noise-budget"),
+    };
+}
+
+function showEngagementPolicyControls(policy) {
+    setChecked("engagement-allow-exploitation", Boolean(policy.allow_exploitation));
+    setChecked("engagement-allow-lateral", Boolean(policy.allow_lateral_movement));
+    setValue("engagement-credential-mode", policy.credential_attack_mode || "blocked");
+    setValue("engagement-lockout-mode", policy.lockout_risk_mode || "blocked");
+    setValue("engagement-stability-mode", policy.stability_risk_mode || "approval");
+    setValue("engagement-detection-mode", policy.detection_risk_mode || "low");
+    setValue("engagement-approval-mode", policy.approval_mode || "risky");
+    setValue("engagement-noise-budget", policy.noise_budget || "low");
+}
+
+// Picking a preset shows that preset's values in every control: they are what gets saved with its name.
+function schedulerPresetPicked() {
+    const preset = String(getValue("scheduler-goal-select") || "internal_recon").trim().toLowerCase();
+    if (preset !== "custom") {
+        const policy = savedEngagementPolicyForPreset(preset) || defaultEngagementPolicyForPreset(preset);
+        showEngagementPolicyControls(policy);
+        applySchedulerRolloutFlags(schedulerFeatureFlagsShown, policy.runner_preference || "local");
+    }
+    syncEngagementPresetControls();
+}
+
+let schedulerFeatureFlagsShown = {};
+let schedulerPolicyShown = "";  // the policy controls as last filled in from the server
+
 function applySchedulerPreferences(prefs) {
     if (!prefs) {
         return;
@@ -7056,6 +7134,7 @@ function applySchedulerPreferences(prefs) {
         prefs.engagement_policy,
         prefs.goal_profile || "internal_asset_discovery",
     );
+    savedEngagementPolicy = policy;
     setText("scheduler-mode", prefs.mode || "");
     setText("scheduler-goal", policy.preset_label || policy.preset || prefs.goal_profile || "");
     setText("scheduler-families", prefs.preapproved_families_count || 0);
@@ -7066,15 +7145,10 @@ function applySchedulerPreferences(prefs) {
     setValue("engagement-scope-select", policy.scope || "internal");
     setValue("engagement-intent-select", policy.intent || "recon");
     syncEngagementPresetControls();
-    setChecked("engagement-allow-exploitation", Boolean(policy.allow_exploitation));
-    setChecked("engagement-allow-lateral", Boolean(policy.allow_lateral_movement));
-    setValue("engagement-credential-mode", policy.credential_attack_mode || "blocked");
-    setValue("engagement-lockout-mode", policy.lockout_risk_mode || "blocked");
-    setValue("engagement-stability-mode", policy.stability_risk_mode || "approval");
-    setValue("engagement-detection-mode", policy.detection_risk_mode || "low");
-    setValue("engagement-approval-mode", policy.approval_mode || "risky");
+    showEngagementPolicyControls(policy);
     applySchedulerRolloutFlags(featureFlags, policy.runner_preference || "local");
-    setValue("engagement-noise-budget", policy.noise_budget || "low");
+    schedulerFeatureFlagsShown = featureFlags;
+    schedulerPolicyShown = JSON.stringify(readEngagementPolicyControls());
     setValue("scheduler-provider-select", prefs.provider || "none");
     setValue("scheduler-concurrency-input", String(prefs.max_concurrency || 1));
     setValue("scheduler-host-concurrency-input", String(prefs.max_host_concurrency || 1));
@@ -7643,22 +7717,8 @@ function collectSchedulerPreferencesFromForm() {
         : Boolean(credentialCaptureState.panelEnabled);
     const engagementPolicy = normalizeEngagementPolicyPayload(
         {
-            preset: selectedPreset,
-            scope: selectedPreset === "custom"
-                ? getValue("engagement-scope-select")
-                : presetDefaults.scope,
-            intent: selectedPreset === "custom"
-                ? getValue("engagement-intent-select")
-                : presetDefaults.intent,
-            allow_exploitation: getChecked("engagement-allow-exploitation"),
-            allow_lateral_movement: getChecked("engagement-allow-lateral"),
-            credential_attack_mode: getValue("engagement-credential-mode"),
-            lockout_risk_mode: getValue("engagement-lockout-mode"),
-            stability_risk_mode: getValue("engagement-stability-mode"),
-            detection_risk_mode: getValue("engagement-detection-mode"),
-            approval_mode: getValue("engagement-approval-mode"),
-            runner_preference: getValue("engagement-runner-preference"),
-            noise_budget: getValue("engagement-noise-budget"),
+            ...readEngagementPolicyControls(),
+            ...(selectedPreset === "custom" ? {} : {scope: presetDefaults.scope, intent: presetDefaults.intent}),
             custom_overrides: {},
         },
         selectedPreset,
@@ -11996,15 +12056,18 @@ async function approveApproval(approvalId, familyAction = "") {
     const resolvedFamilyAction = String(familyAction || "");
     const approveFamily = resolvedFamilyAction === "allowed";
     try {
-        await postJson(`/api/scheduler/approvals/${approvalId}/approve`, {
+        const body = await postJson(`/api/scheduler/approvals/${approvalId}/approve`, {
             approve_family: approveFamily,
             run_now: true,
             family_action: resolvedFamilyAction,
         });
+        const accepted = resolvedFamilyAction === "allowed"
+            ? `Approval ${approvalId} accepted and family allowed`
+            : `Approval ${approvalId} accepted`;
         setWorkspaceStatus(
-            resolvedFamilyAction === "allowed"
-                ? `Approval ${approvalId} accepted and family allowed`
-                : `Approval ${approvalId} accepted`,
+            body?.job
+                ? accepted
+                : `${accepted}, but nothing was started: with the manual runner, or for a tool a person has to run, you run the command yourself.`,
         );
         await Promise.all([loadApprovals(), pollSnapshot()]);
     } catch (err) {
@@ -12398,6 +12461,15 @@ async function pollSnapshot() {
     }
 }
 
+// An agent, the API or another tab may have tightened the policy since this page loaded it.
+async function refreshSavedEngagementPolicy() {
+    const prefs = await fetchJson("/api/scheduler/preferences");
+    savedEngagementPolicy = normalizeEngagementPolicyPayload(
+        prefs.engagement_policy,
+        prefs.goal_profile || "internal_asset_discovery",
+    );
+}
+
 async function loadSchedulerPreferences() {
     try {
         const response = await fetch("/api/scheduler/preferences", {cache: "no-store"});
@@ -12420,6 +12492,11 @@ async function saveSchedulerPreferences(event) {
     let payload;
     try {
         payload = collectSchedulerPreferencesFromForm();
+        if (JSON.stringify(readEngagementPolicyControls()) === schedulerPolicyShown) {
+            // Not edited here, so not ours to write back: it may have been tightened since the form was filled in.
+            delete payload.engagement_policy;
+            delete payload.goal_profile;
+        }
     } catch (err) {
         if (statusNode) {
             statusNode.textContent = err.message || "Save failed";
@@ -12580,8 +12657,8 @@ async function createNewTemporaryProject() {
     if (isTemporary && hostCount > 0 && !(await confirmAction({
         title: "New Workspace",
         message: `The current temporary workspace has ${hostCount} host${hostCount === 1 ? "" : "s"} and has not been saved.`,
-        detail: "Starting a new workspace discards it. Use Workspace > Save As first to keep it.",
-        confirmLabel: "Discard and Create",
+        detail: "It stays in the temporary folder and in the project list until you delete it there. Use Workspace > Save As first to keep it somewhere safe.",
+        confirmLabel: "Create New",
     }))) {
         return;
     }
@@ -13231,17 +13308,28 @@ async function runNmapScanImpl() {
     const scanOptions = getNmapScanOptions(scanMode);
     const discovery = Boolean(scanOptions.discovery);
     const staged = false;
-    const engagementPolicy = buildEngagementPolicyForPresetSelection(getSelectedNmapEngagementPreset(), {
+    const pickedPreset = getSelectedNmapEngagementPreset();
+    const policyChanged = engagementPolicyChoiceChanged(pickedPreset);
+    try {
+        await refreshSavedEngagementPolicy();
+    } catch (err) {
+        setActionStatus(`Scan failed: ${err.message}`, true);
+        return;
+    }
+    const engagementPolicy = buildEngagementPolicyForPresetSelection(pickedPreset, {
         fallbackGoalProfile: getValue("scheduler-goal-select") || "internal_recon",
     });
 
     setActionStatus("Queueing Nmap scan job...");
     try {
-        const schedulerPrefs = await postJson("/api/scheduler/preferences", {
-            engagement_policy: engagementPolicy,
-            goal_profile: legacyGoalProfileFromEngagementPolicy(engagementPolicy),
-        });
-        applySchedulerPreferences(schedulerPrefs);
+        if (policyChanged) {
+            applySchedulerPreferences(await postJson("/api/scheduler/preferences", {
+                engagement_policy: engagementPolicy,
+                goal_profile: legacyGoalProfileFromEngagementPolicy(engagementPolicy),
+            }));
+        } else {
+            await loadSchedulerPreferences();
+        }
         syncStartupSchedulerFromMain();
         const body = scanMode === "passive_capture"
             ? await postJson("/api/scan/passive-capture", {
@@ -14210,7 +14298,7 @@ window.addEventListener("DOMContentLoaded", () => {
     }
     const schedulerGoalSelect = document.getElementById("scheduler-goal-select");
     if (schedulerGoalSelect) {
-        schedulerGoalSelect.addEventListener("change", syncEngagementPresetControls);
+        schedulerGoalSelect.addEventListener("change", schedulerPresetPicked);
     }
     const engagementScopeSelect = document.getElementById("engagement-scope-select");
     if (engagementScopeSelect) {

@@ -227,4 +227,5 @@ def scheduler_command_placeholders(
         "ROOT_DOMAIN": shlex.quote(root_domain) if root_domain else "",
         "GRAYHAT_API_KEY": shlex.quote(scheduler_integration_api_key("grayhatwarfare", config)),
         "SHODAN_API_KEY": shlex.quote(scheduler_integration_api_key("shodan", config)),
+        "CHAOS_API_KEY": shlex.quote(scheduler_integration_api_key("chaos", config)),
     }

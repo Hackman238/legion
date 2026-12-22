@@ -1,7 +1,7 @@
 from typing import Any, Dict, List, Optional
 
 from app.scheduler.family import build_command_family_id
-from app.scheduler.models import ActionSpec, WEB_SERVICE_IDS
+from app.scheduler.models import ActionSpec, WEB_SERVICE_IDS, infer_runner_type
 from app.scheduler.risk import classify_risk_tags
 
 
@@ -37,22 +37,6 @@ def _extract_parameter_schema(command_template: str) -> Dict[str, Any]:
     from app.scheduler.models import _extract_parameter_schema as _shared_extract_parameter_schema
 
     return _shared_extract_parameter_schema(command_template)
-
-
-def _infer_runner_type(tool_id: str, service_scope: List[str], command_template: str) -> str:
-    tool_text = " ".join([
-        str(tool_id or ""),
-        str(command_template or ""),
-        " ".join(str(item or "") for item in list(service_scope or [])),
-    ]).lower()
-    normalized_tool = str(tool_id or "").strip().lower()
-    if normalized_tool in {"screenshooter", "x11screen"}:
-        return "browser"
-    if normalized_tool in {"responder", "ntlmrelayx"}:
-        return "manual"
-    if any(token in tool_text for token in ["manual", "operator", "clipboard"]):
-        return "manual"
-    return "local"
 
 
 def _infer_artifact_types(tool_id: str, command_template: str) -> List[str]:
@@ -220,11 +204,11 @@ class ActionRegistry:
                 tool_id=tool_id,
                 label=str(port_row.get("label", "") or tool_id),
                 service_scope=service_scope,
-                runner_type=_infer_runner_type(tool_id, service_scope, command_template),
+                runner_type=infer_runner_type(tool_id),
             )
             methodology_tags = _infer_methodology_tags(tool_id, service_scope, risk_tags)
             requires_web_context = bool({str(item).lower() for item in service_scope} & WEB_SERVICE_IDS)
-            runner_type = _infer_runner_type(tool_id, service_scope, command_template)
+            runner_type = infer_runner_type(tool_id)
             action = ActionSpec(
                 action_id=str(tool_id),
                 tool_id=str(tool_id),

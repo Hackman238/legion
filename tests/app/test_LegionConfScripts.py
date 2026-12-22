@@ -35,9 +35,15 @@ class LegionConfScriptsTest(unittest.TestCase):
             self.skipTest("not a git checkout")
         if shutil.which("git") is None:
             self.skipTest("git not available")
+        probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=REPO, capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("git cannot read this checkout (for example a tree owned by another user)")
+        with open(os.path.join(REPO, "legion.conf"), encoding="utf-8") as handle:
+            text = handle.read()
         for ref in self._referenced_scripts():
             path = ref.lstrip("./")
-            if not os.path.exists(os.path.join(REPO, path)):
+            # A guarded reference is a script the operator drops in; only bundled ones have to be tracked.
+            if not os.path.exists(os.path.join(REPO, path)) or f"-f {ref}" in text or f"-f ./{path}" in text:
                 continue
             ignored = subprocess.run(["git", "check-ignore", "-q", path], cwd=REPO)
             self.assertNotEqual(0, ignored.returncode, f"{path} is ignored by .gitignore")

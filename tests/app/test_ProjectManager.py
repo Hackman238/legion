@@ -15,6 +15,7 @@ Copyright (c) 2025 Shane William Scott
 
 Author(s): Shane Scott (sscott@shanewilliamscott.com), Dmitriy Dubson (d.dubson@gmail.com)
 """
+import shutil
 import unittest
 from unittest import mock
 from unittest.mock import MagicMock, patch
@@ -100,6 +101,7 @@ class ProjectManagerTest(unittest.TestCase):
 
         projectName = "some-existing-project"
         self.mockShell.create_temporary_directory.return_value = "/running/folder"
+        self.addCleanup(shutil.rmtree, "some-existing-project-tool-output", ignore_errors=True)
         openedExistingProject: Project = self.projectManager.openExistingProject(projectName, "legion")
         self.assertFalse(openedExistingProject.properties.isTemporary)
         self.assertEqual(openedExistingProject.properties.projectName, "some-existing-project")

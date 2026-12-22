@@ -3,8 +3,8 @@
 # With no arguments it starts the web interface (the primary surface); any
 # arguments are passed straight to legion.py, e.g. `legion --headless ...`,
 # `legion --mcp-server`, or `legion --web --web-bind-all`.
-cd /usr/share/legion || exit 1
+# It stays in the directory it was started from, so relative file arguments mean what they say.
 if [ "$#" -eq 0 ]; then
-    exec python3 legion.py --web
+    exec python3 /usr/share/legion/legion.py --web
 fi
-exec python3 legion.py "$@"
+exec python3 /usr/share/legion/legion.py "$@"

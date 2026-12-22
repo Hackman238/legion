@@ -34,6 +34,25 @@ def _normalize_text_list(values: Any) -> List[str]:
     return cleaned
 
 
+_MANUAL_TOOL_ID = re.compile(r"(?:^|[^a-z0-9])(?:manual|operator|clipboard)(?:$|[^a-z0-9])")
+
+
+def infer_runner_type(tool_id: str) -> str:
+    """Which runner a tool is made for, from its id alone.
+
+    The command is deliberately not searched: it carries install paths, parameter values and targets, and a
+    directory or a parameter that happens to contain "operator" must not turn a tool into a manual one.
+    """
+    normalized_tool = str(tool_id or "").strip().lower()
+    if normalized_tool in {"screenshooter", "x11screen"}:
+        return "browser"
+    if normalized_tool in {"responder", "ntlmrelayx"}:
+        return "manual"
+    if _MANUAL_TOOL_ID.search(normalized_tool):
+        return "manual"
+    return "local"
+
+
 def _extract_parameter_schema(command_template: str) -> Dict[str, Any]:
     placeholders = sorted(set(re.findall(r"\[([A-Z0-9_]+)\]", str(command_template or ""))))
     properties = {}
@@ -220,13 +239,8 @@ class PlanStep:
         protocol_name = _normalize_protocol(protocol)
         service_scope = _normalize_text_list((target_ref or {}).get("service"))
         normalized_tool = str(tool_id or "").strip().lower()
-        runner_type = "local"
-        artifact_types: List[str] = []
-        if normalized_tool in {"screenshooter", "x11screen"}:
-            runner_type = "browser"
-            artifact_types = ["screenshot"]
-        elif normalized_tool in {"responder", "ntlmrelayx"}:
-            runner_type = "manual"
+        runner_type = infer_runner_type(normalized_tool)
+        artifact_types: List[str] = ["screenshot"] if runner_type == "browser" else []
 
         action = ActionSpec(
             action_id=str(tool_id or "").strip() or "unknown-action",

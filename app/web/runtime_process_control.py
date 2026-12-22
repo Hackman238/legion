@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from typing import Any, Dict, Optional
 
 from sqlalchemy import text
@@ -61,6 +62,29 @@ def signal_process_tree(proc: Optional[subprocess.Popen], *, force: bool = False
             pass
 
 
+def own_process_group(proc) -> int:
+    """The process group a tool leads (each is started in its own session), or 0."""
+    try:
+        pid = int(proc.pid)
+        return pid if os.name != "nt" and os.getpgid(pid) == pid else 0
+    except Exception:
+        return 0
+
+
+def kill_process_group_remains(group_id: int, grace: float = 1.0) -> None:
+    """SIGKILL what is left of a group whose leader has exited. Its id is not reused while it has members."""
+    deadline = time.monotonic() + grace
+    while group_id > 0:
+        try:
+            if time.monotonic() >= deadline:
+                os.killpg(group_id, signal.SIGKILL)
+                return
+            os.killpg(group_id, 0)
+        except OSError:
+            return  # nobody left
+        time.sleep(0.05)
+
+
 def kill_process(runtime, process_id: int) -> Dict[str, Any]:
     process_key = int(process_id)
     with runtime._process_runtime_lock:
@@ -75,11 +99,15 @@ def kill_process(runtime, process_id: int) -> Dict[str, Any]:
             # discards the entry when it unregisters the process.
             with runtime._process_runtime_lock:
                 runtime._kill_requests.add(process_key)
+            group_id = own_process_group(proc)
             runtime._signal_process_tree(proc, force=False)
             try:
                 proc.wait(timeout=2)
             except Exception:
                 runtime._signal_process_tree(proc, force=True)
+            else:
+                # Only the shell is known to be gone; a tool that ignores SIGTERM is still in its group.
+                kill_process_group_remains(group_id)
             killed = True
         if killed:
             with runtime._lock:

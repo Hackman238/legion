@@ -125,7 +125,10 @@ class GovernedToolRunTest(unittest.TestCase):
             result = ScanService(runtime).start_governed_nmap_scan(
                 {"targets": ["10.0.0.0/24"], "scan_mode": "easy", "nmap_path": "/bin/echo", "nmap_args": "-T3"})
         self.assertEqual("accepted", result["status"])
-        self.assertEqual("nmap -T3", evaluate.call_args.args[1])
+        judged = evaluate.call_args.args[1]
+        self.assertTrue(judged.startswith("nmap -n -T3 "), judged)  # the scan that will run, not just the arguments
+        self.assertNotIn("10.0.0.0/24", judged)  # a host name must not be able to look like a tool
+        self.assertTrue(callable(runtime.start_nmap_scan_job.call_args.kwargs["policy_check"]))
         self.assertEqual("nmap", runtime.start_nmap_scan_job.call_args.kwargs["nmap_path"])  # never the caller's
         held = dict(allowed, state="approval_required", risk_tags=["high_detection_likelihood"])
         with mock.patch("app.web.runtime_tools.evaluate_command_policy", return_value=held):

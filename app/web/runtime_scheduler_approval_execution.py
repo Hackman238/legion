@@ -10,10 +10,14 @@ from app.scheduler.approvals import (
 from app.scheduler.audit import update_scheduler_decision_for_approval
 from app.scheduler.planner import ScheduledAction
 from app.scheduler.policy_engine import evaluate_policy_for_risk_tags
+from app.scheduler.risk import classify_risk_tags
 from app.web import runtime_scheduler_decision_execution as web_runtime_scheduler_decision_execution
 
 
 execute_scheduler_decision = web_runtime_scheduler_decision_execution.execute_scheduler_decision
+
+
+_FAMILY_STRICTNESS = {"approval_required": 1, "suppressed": 2, "blocked": 3}
 
 
 def active_execution_job_for_approval(runtime, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -134,22 +138,36 @@ def reject_scheduler_approval(
         reason: str = "rejected via web",
         family_action: str = "",
         *,
+        tighten_only: bool = False,
         ensure_scheduler_approval_table_fn=ensure_scheduler_approval_table,
         get_pending_approval_fn=get_pending_approval,
         update_pending_approval_fn=update_pending_approval,
         update_scheduler_decision_for_approval_fn=update_scheduler_decision_for_approval,
 ):
+    """Reject a request, optionally changing how its command family is treated from now on.
+
+    `tighten_only` is for a caller that may not loosen the policy: it cannot turn a family a person has blocked or
+    suppressed back into one that merely needs approval.
+    """
     with runtime._lock:
         project = runtime._require_active_project()
         ensure_scheduler_approval_table_fn(project.database)
         item = get_pending_approval_fn(project.database, int(approval_id))
         if item is None:
             raise KeyError(f"Unknown approval id: {approval_id}")
-        if str(item.get("status", "")).strip().lower() in {"running", "executed", "failed"}:
-            return item  # already executed (or executing): the decision log must keep saying so
+        if str(item.get("status", "")).strip().lower() in {"running", "executed", "failed", "rejected"}:
+            return item  # already decided (or executing): the decision log must keep saying so
         resolved_family_action = str(family_action or "").strip().lower()
         if resolved_family_action not in {"", "approval_required", "suppressed", "blocked"}:
             resolved_family_action = ""
+        if tighten_only and resolved_family_action:
+            family_id = str(item.get("command_family_id", "") or "").strip()
+            current_state = runtime.scheduler_config.get_family_policy_state(family_id) if family_id else ""
+            if _FAMILY_STRICTNESS.get(current_state, 0) > _FAMILY_STRICTNESS[resolved_family_action]:
+                raise PermissionError(
+                    f"This command family is already {current_state}; setting it to {resolved_family_action} would "
+                    "loosen the policy."
+                )
         applied_family_state = runtime._apply_family_policy_action(item, resolved_family_action, reason=reason)
         updated = update_pending_approval_fn(
             project.database,
@@ -170,6 +188,26 @@ def reject_scheduler_approval(
     return result
 
 
+def _execute_approved_item(
+        runtime, decision, item: Dict[str, Any], *, approval_id: int, job_id: int, runner_preference: str,
+        runner_settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    return runtime._execute_scheduler_decision(
+        decision,
+        host_ip=str(item.get("host_ip", "")),
+        port=str(item.get("port", "")),
+        protocol=str(item.get("protocol", "tcp") or "tcp"),
+        service_name=str(item.get("service", "")),
+        command_template=str(item.get("command_template", "")),
+        timeout=int(item.get("timeout_seconds", 0) or 0) or 300,
+        job_id=int(job_id),
+        capture_metadata=True,
+        approval_id=int(approval_id),
+        runner_preference=runner_preference,
+        runner_settings=runner_settings,
+    )
+
+
 def execute_approved_scheduler_item(
         runtime,
         approval_id: int,
@@ -188,10 +226,15 @@ def execute_approved_scheduler_item(
             return {"approval_id": int(approval_id), "status": item.get("status", "")}
         family_id = str(item.get("command_family_id", "") or "").strip()
         current_family_state = runtime.scheduler_config.get_family_policy_state(family_id) if family_id else ""
+        engagement_policy = runtime._load_engagement_policy_locked(persist_if_missing=True)
+        # The stored tags are what the person saw; the command is read again because an older Legion may have
+        # queued it without a tag that is blocked today.
+        risk_tags = list(dict.fromkeys(
+            runtime._split_csv(str(item.get("risk_tags", "") or item.get("danger_categories", "")))
+            + classify_risk_tags(str(item.get("command_template", "") or ""), tool_id=str(item.get("tool_id", "") or ""))
+        ))
         policy_now = evaluate_policy_for_risk_tags(
-            runtime._split_csv(str(item.get("risk_tags", "") or item.get("danger_categories", ""))),
-            runtime._load_engagement_policy_locked(persist_if_missing=True),
-            family_policy_state=current_family_state,
+            risk_tags, engagement_policy, family_policy_state=current_family_state,
         )
         if policy_now.is_blocked:
             blocked_reason = f"blocked by current policy at execution time: {policy_now.reason}".strip()
@@ -227,6 +270,7 @@ def execute_approved_scheduler_item(
                 "reason": "manual runner requires operator execution",
                 "process_id": 0,
             }
+        runner_settings = runtime.scheduler_config.load().get("runners", {})
         update_pending_approval_fn(
             project.database,
             int(approval_id),
@@ -269,18 +313,23 @@ def execute_approved_scheduler_item(
     )
     decision.linked_evidence_refs = runtime._split_csv(str(item.get("evidence_refs", "")))
 
-    execution_result = runtime._execute_scheduler_decision(
-        decision,
-        host_ip=str(item.get("host_ip", "")),
-        port=str(item.get("port", "")),
-        protocol=str(item.get("protocol", "tcp") or "tcp"),
-        service_name=str(item.get("service", "")),
-        command_template=str(item.get("command_template", "")),
-        timeout=300,
-        job_id=int(job_id or 0),
-        capture_metadata=True,
-        approval_id=int(approval_id),
-    )
+    try:
+        execution_result = _execute_approved_item(
+            runtime, decision, item, approval_id=int(approval_id), job_id=int(job_id or 0),
+            runner_preference=str((engagement_policy or {}).get("runner_preference", "") or ""),
+            runner_settings=runner_settings,
+        )
+    except Exception as exc:
+        # Still marked running, it could be neither decided again nor requested again.
+        with runtime._lock:
+            failed_reason = f"approved & failed ({exc})"
+            update_pending_approval_fn(
+                project.database, int(approval_id), status="failed", decision_reason=failed_reason,
+            )
+            update_scheduler_decision_for_approval_fn(
+                project.database, int(approval_id), approved=True, executed=False, reason=failed_reason,
+            )
+        raise
     executed = bool(execution_result.get("executed", False))
     reason = str(execution_result.get("reason", "") or "")
     process_id = int(execution_result.get("process_id", 0) or 0)

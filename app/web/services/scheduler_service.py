@@ -41,8 +41,10 @@ class SchedulerService:
             return self.runtime.get_engagement_policy()
         return self.runtime.get_scheduler_preferences().get("engagement_policy", {})
 
-    def update_engagement_policy(self, payload: Any) -> Dict[str, Any]:
+    def update_engagement_policy(self, payload: Any, *, tighten_only: bool = False) -> Dict[str, Any]:
         updates = payload if isinstance(payload, dict) else {}
+        if tighten_only:
+            return self.runtime.set_engagement_policy(updates, tighten_only=True)
         if hasattr(self.runtime, "set_engagement_policy"):
             return self.runtime.set_engagement_policy(updates)
         return self.update_preferences({"engagement_policy": updates}).get("engagement_policy", {})
@@ -140,12 +142,13 @@ class SchedulerService:
         status_code = 202 if result.get("job") else 200
         return {"status": "ok", **result}, status_code
 
-    def reject_approval(self, approval_id: int, payload: Any) -> Dict[str, Any]:
+    def reject_approval(self, approval_id: int, payload: Any, *, tighten_only: bool = False) -> Dict[str, Any]:
         request = SchedulerRejectionRequest.from_payload(payload)
         result = self.runtime.reject_scheduler_approval(
             approval_id=approval_id,
             reason=request.reason,
             family_action=request.family_action,
+            **({"tighten_only": True} if tighten_only else {}),
         )
         return {"status": "ok", "approval": result}
 

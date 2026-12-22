@@ -12,6 +12,7 @@ from typing import Dict, Optional, Tuple
 
 from app.hostsfile import normalize_hostname_alias
 from app.nmap_enrichment import is_unknown_hostname
+from app.target_validation import is_safe_host, require_safe_host, require_safe_port
 
 _NUMERIC_TARGET_COMMAND_PATTERNS = (
     re.compile(r"(?i)\blegion_banner_target="),
@@ -19,6 +20,7 @@ _NUMERIC_TARGET_COMMAND_PATTERNS = (
     re.compile(r"(?i)\b(?:nc|netcat)\b(?:(?![;&|()]).)*\s-[A-Za-z]*n[A-Za-z]*(?:\s|$)"),
     re.compile(r"(?i)^\s*nbtscan\b"),
     re.compile(r"(?i)^\s*unicornscan\b"),
+    re.compile(r"(?i)\bsmbenum\.sh\b"),  # nbtscan, nmblookup and `net -I` in it take only addresses
 )
 _TLS_WEB_SERVICE_IDS = {"https", "ssl", "https-alt", "https?", "ssl/http", "ssl|http"}
 
@@ -116,8 +118,17 @@ def apply_preferred_target_placeholders(
         service_name: str = "",
         extra_placeholders: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str]:
+    """Fill in a command template. The result is run by a shell, so an unsafe host or port raises ValueError."""
     command = str(template or "")
     target_host = choose_preferred_command_host(hostname, ip, command)
+    if str(ip or "").strip():
+        require_safe_host(ip)
+        if not is_safe_host(target_host):  # an odd stored host name: the address does as well
+            target_host = str(ip).strip()
+    elif target_host:
+        require_safe_host(target_host)
+    if port is not None:
+        require_safe_port(port)
     command = command.replace("[IP]", target_host)
     if port is not None:
         command = command.replace("[PORT]", str(port))

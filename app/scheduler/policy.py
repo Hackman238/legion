@@ -1,5 +1,5 @@
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any, Dict, Optional
 
 from sqlalchemy import text
@@ -22,6 +22,12 @@ VALID_DETECTION_RISK_MODE = {"low", "medium", "high"}
 VALID_APPROVAL_MODE = {"never", "risky", "always"}
 VALID_RUNNER_PREFERENCE = {"local", "container", "browser", "manual", "auto"}
 VALID_NOISE_BUDGET = {"low", "medium", "high"}
+
+# Overrides the policy engine reads as switches; JSON callers send them as strings too, and "false" is not true.
+BOOLEAN_CUSTOM_OVERRIDES = {"allow_destructive_write", "allow_persistence", "allow_data_exfiltration"}
+
+# Presets that also narrow which actions the scheduler considers and which ports it scans, not only what is allowed.
+NARROW_PRESETS = {"external_recon", "internal_quick_recon"}
 
 ENGAGEMENT_PRESET_LABELS = {
     "external_recon": "External Recon",
@@ -148,7 +154,10 @@ def _normalize_choice(value: Any, valid_values: set, *, default: str) -> str:
 def _normalize_custom_overrides(value: Any) -> Dict[str, Any]:
     if not isinstance(value, dict):
         return {}
-    return {str(key): item for key, item in value.items() if str(key).strip()}
+    return {
+        str(key): _normalize_bool(item) if str(key) in BOOLEAN_CUSTOM_OVERRIDES else item
+        for key, item in value.items() if str(key).strip()
+    }
 
 
 def preset_from_legacy_goal_profile(goal_profile: str) -> str:
@@ -225,6 +234,9 @@ class EngagementPolicy:
         return payload
 
 
+POLICY_FIELDS = frozenset(item.name for item in fields(EngagementPolicy))
+
+
 def normalize_engagement_policy(
         raw: Optional[Dict[str, Any]] = None,
         *,
@@ -292,6 +304,38 @@ def normalize_engagement_policy(
         ),
         custom_overrides=_normalize_custom_overrides(source.get("custom_overrides")),
     )
+
+
+_STRICTEST_FIRST = {
+    "intent": ("recon", "pentest"),
+    "credential_attack_mode": ("blocked", "approval", "allowed"),
+    "lockout_risk_mode": ("blocked", "approval", "allowed"),
+    "stability_risk_mode": ("blocked", "approval", "allowed"),
+    "detection_risk_mode": ("low", "medium", "high"),
+    "approval_mode": ("always", "risky", "never"),
+    "noise_budget": ("low", "medium", "high"),
+    "runner_preference": ("manual", "container", "local", "browser", "auto"),
+}
+
+
+def limit_engagement_policy(policy: EngagementPolicy, ceiling: EngagementPolicy) -> EngagementPolicy:
+    """`policy` with every field that allows more than `ceiling` brought down to it."""
+    changes: Dict[str, Any] = {}
+    for name, order in _STRICTEST_FIRST.items():
+        ours, limit = getattr(policy, name), getattr(ceiling, name)
+        if order.index(ours) > order.index(limit):
+            changes[name] = limit
+    for name in ("allow_exploitation", "allow_lateral_movement"):
+        if getattr(policy, name) and not getattr(ceiling, name):
+            changes[name] = False
+    overrides = dict(policy.custom_overrides or {})
+    for name in BOOLEAN_CUSTOM_OVERRIDES:
+        if overrides.get(name) and not dict(ceiling.custom_overrides or {}).get(name):
+            overrides[name] = False
+            changes["custom_overrides"] = overrides
+    if ceiling.preset in NARROW_PRESETS and policy.preset != ceiling.preset:
+        changes["preset"], changes["scope"] = ceiling.preset, ceiling.scope
+    return replace(policy, **changes) if changes else policy
 
 
 _ensure_column = ensure_column

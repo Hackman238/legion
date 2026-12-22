@@ -19,6 +19,7 @@ def queue_scheduler_approval(
         protocol: str,
         service_name: str,
         command_template: str,
+        timeout: int = 0,
 ) -> int:
     with runtime._lock:
         project = runtime._require_active_project()
@@ -47,6 +48,7 @@ def queue_scheduler_approval(
             "evidence_refs": ",".join(str(item) for item in list(decision.linked_evidence_refs or []) if str(item).strip()),
             "decision_reason": "pending approval",
             "execution_job_id": "",
+            "timeout_seconds": int(timeout or 0),
         })
     runtime._emit_ui_invalidation("approvals", "overview")
     return approval_id
